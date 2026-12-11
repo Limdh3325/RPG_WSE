@@ -10,5 +10,6 @@
 - 요구사항이나 접근이 변경되면 원래 기준을 지우지 않고 변경 이유·시점·결정 주체를 기록한다. 중요한 설계 변경은 기존 ADR 절차를 따른다.
 - 완료 시 `outbox/TEMPLATE.md`로 같은 ID의 결과 기록을 만들고 인수 조건별 증거, 실패와 수정, 미검증 사항, 실제 통합 상태를 연결한다. 이후 발견된 결함도 원래 작업 기록에 추가한다.
 - 검증은 PASS / FAIL / SKIP / NOT RUN으로 구분한다. 실행하지 않은 검사, DB skip, 로컬 성공을 통합·운영 성공으로 보고하지 않는다. 커밋·PR이 없으면 없다고 기록한다.
+- 작업 기록과 PR은 `node scripts/check-work-records.mjs --work WORK-YYYYMMDD-NN`(병합 후에는 `--require-merged` 포함)로 검증하고, PR 생성 시 [PR 템플릿](.github/pull_request_template.md)을 사용한다.
 - 문서 원본과 한·영 대응본을 함께 갱신한다. 통합 설계서와 manifest는 직접 편집하지 않고 `node scripts/sync-design-docs.mjs` 및 `--check`로 생성·검사한다.
 - 작업 기록은 실제 관찰과 증거를 바탕으로 작성한다. 과거 기록을 추정으로 채우거나 과거 상태표를 현재 완료 상태로 덮어쓰지 않는다.
