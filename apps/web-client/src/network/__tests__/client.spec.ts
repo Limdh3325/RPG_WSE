@@ -258,6 +258,20 @@ describe('GameClient Network & Protocol Unit Tests (Rust shared-protocol v1 comp
     expect(resync).toBeDefined();
     expect(resync.payload.last_seen_revision).toBe(10);
     expect(resync.payload.reason).toContain('Delta sequence gap');
+    expect(client.getLastDeltaSeq()).toBe(1);
+
+    ws.receiveMessage({ type: 'world_snapshot', payload: {
+      snapshot_id: 'snap-2', world_revision: 11, region_tick: 106, entities: [],
+    } });
+    const moved = { id: 'actor-1', x: 33, y: 32, entity_type: 'player' };
+    ws.receiveMessage({ type: 'state_delta', payload: {
+      baseline_id: 'snap-1', delta_seq: 6, region_tick: 105, changed: [moved], removed: [],
+    } });
+    expect(client.getEntities()).toEqual([]);
+    ws.receiveMessage({ type: 'state_delta', payload: {
+      baseline_id: 'snap-2', delta_seq: 1, region_tick: 107, changed: [moved], removed: [],
+    } });
+    expect(client.getEntities()).toEqual([moved]);
 
     client.disconnect();
   });

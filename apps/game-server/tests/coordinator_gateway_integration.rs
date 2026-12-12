@@ -121,8 +121,8 @@ async fn test_game_server_coordinator_and_websocket_command_routing() {
         command_id,
         actor_id,
         payload: WireCommandPayload::Move {
-            target_x: 33_000,
-            target_y: 32_000,
+            target_x: 33,
+            target_y: 32,
         },
     };
     ws.send(Message::Text(serde_json::to_string(&cmd).unwrap().into()))
@@ -197,8 +197,8 @@ async fn test_game_server_coordinator_and_websocket_command_routing() {
         command_id: Uuid::new_v4(),
         actor_id,
         payload: WireCommandPayload::Move {
-            target_x: 34_000,
-            target_y: 32_000,
+            target_x: 34,
+            target_y: 32,
         },
     };
     ws.send(Message::Text(serde_json::to_string(&next).unwrap().into()))
@@ -234,12 +234,12 @@ async fn test_game_server_coordinator_and_websocket_command_routing() {
             actor_id,
             payload: WireCommandPayload::Move {
                 target_x: x,
-                target_y: 32_000,
+                target_y: 32,
             },
         };
         Message::Text(serde_json::to_string(&command).unwrap().into())
     };
-    ws.send(move_to(15_000)).await.unwrap();
+    ws.send(move_to(15)).await.unwrap();
     tokio::time::timeout(Duration::from_secs(4), async {
         let mut initial_delta = true;
         loop {
@@ -265,7 +265,7 @@ async fn test_game_server_coordinator_and_websocket_command_routing() {
     })
     .await
     .expect("actor did not leave AOI");
-    ws.send(move_to(32_000)).await.unwrap();
+    ws.send(move_to(32)).await.unwrap();
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             if let ServerMessage::EntityEnter { entity } = recv(&mut reopened).await {

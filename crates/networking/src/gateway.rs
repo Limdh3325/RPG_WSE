@@ -578,9 +578,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
                 // Dispatch to RegionCoordinator, engine simulation, or command channel
                 if let Some(ref coord) = state.coordinator {
                     let cmd_payload = match payload {
-                        WireCommandPayload::Move { target_x, target_y } => {
-                            CommandPayload::Move { target_x, target_y }
-                        }
+                        WireCommandPayload::Move { target_x, target_y } => CommandPayload::Move {
+                            target_x: target_x.saturating_mul(1000),
+                            target_y: target_y.saturating_mul(1000),
+                        },
                         WireCommandPayload::SetVelocity { dx, dy } => {
                             CommandPayload::SetVelocity { dx, dy }
                         }

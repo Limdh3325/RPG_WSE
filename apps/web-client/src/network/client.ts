@@ -42,6 +42,7 @@ export class GameClient {
   private worldRevision: number = 0;
   private lastSnapshotId: string | null = null;
   private lastDeltaSeq: number = 0;
+  private awaitingSnapshot = false;
   private lastTick: number = 0;
   private lastRtt: number = 0;
 
@@ -210,7 +211,8 @@ export class GameClient {
   }
 
   public sendResyncRequest(reason: string = 'client_manual_resync'): void {
-    this.send({
+    if (this.awaitingSnapshot) return;
+    this.awaitingSnapshot = this.send({
       type: 'resync_request',
       payload: {
         reason,
@@ -316,6 +318,8 @@ export class GameClient {
         }
         this.worldRevision = world_revision;
         this.lastSnapshotId = snapshot_id;
+        this.lastDeltaSeq = 0;
+        this.awaitingSnapshot = false;
         this.lastTick = region_tick;
 
         // Auto-reply SnapshotAck
@@ -332,12 +336,12 @@ export class GameClient {
       }
 
       case 'state_delta': {
-        const { delta_seq, region_tick, changed, removed } = msg.payload;
-
-        // Detect sequence gap
-        if (this.lastDeltaSeq > 0 && delta_seq !== this.lastDeltaSeq + 1) {
-          console.warn(`Delta sequence gap detected: expected ${this.lastDeltaSeq + 1}, got ${delta_seq}`);
+        const { baseline_id, delta_seq, region_tick, changed, removed } = msg.payload;
+        if (this.awaitingSnapshot || baseline_id !== this.lastSnapshotId) break;
+        if (delta_seq <= this.lastDeltaSeq) break;
+        if (delta_seq !== this.lastDeltaSeq + 1) {
           this.sendResyncRequest('Delta sequence gap detected');
+          break;
         }
 
         this.lastDeltaSeq = delta_seq;
@@ -363,12 +367,14 @@ export class GameClient {
       }
 
       case 'entity_enter': {
+        if (this.awaitingSnapshot || !this.lastSnapshotId) break;
         this.entities.set(msg.payload.entity.id, msg.payload.entity);
         this.emit('entity_enter', msg.payload.entity);
         break;
       }
 
       case 'entity_leave': {
+        if (this.awaitingSnapshot || !this.lastSnapshotId) break;
         this.entities.delete(msg.payload.entity_id);
         this.emit('entity_leave', msg.payload.entity_id);
         break;
