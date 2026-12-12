@@ -17,3 +17,4 @@
 | WORK-20261124-01 | SimulationEngine 파이프라인 통합 및 game-server 고도화 로드맵 | [요청](../inbox/WORK-20261124-01.md) | 미작성 | IN_PROGRESS | 작업 브랜치 준비 완료 | 현재 발견 없음 |
 | WORK-20261211-01 | 작업 이력 검증 자동화 장치 구축 (검사 스크립트·PR 템플릿) | [요청](../inbox/WORK-20261211-01.md) | [결과](../outbox/WORK-20261211-01.md) | DONE | GitHub `main` 머지 완료: [#14](https://github.com/Limdh3325/RPG_WSE/pull/14), `838e2ca7f6ad7d588323f0b4035c7ddf1855a0a4` (`origin/main` 확인) | 현재 발견 없음 |
 | WORK-20261212-01 | 다음 개발 작업 우선순위 검토 | [요청](../inbox/WORK-20261212-01.md) | [결과](../outbox/WORK-20261212-01.md) | DONE | main 직접 반영 (0d4fde7) | 현재 발견 없음 |
+| WORK-20261212-02 | 개척촌 플레이 3단계 상세 기획 | [요청·기획 목록](../inbox/WORK-20261212-02.md) | [결과](../outbox/WORK-20261212-02.md) | DONE | 미커밋·미통합 | 현재 발견 없음 |
