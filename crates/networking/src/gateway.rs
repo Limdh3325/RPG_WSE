@@ -424,6 +424,22 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
         server_tx.clone(),
     ));
 
+    let coordinator_snapshot = if let Some(worker) = state.coordinator.as_ref().and_then(|c| c.get_region(game_domain::RegionId(effective_region_id))) {
+        match tokio::time::timeout(AUTH_TIMEOUT, worker.ensure_player(game_domain::EntityId(ticket_data.actor_id))).await {
+            Ok(Ok(snapshot)) => Some(snapshot),
+            result => {
+                warn!(?result, %session_id, "Could not attach actor to region");
+                let msg = ServerMessage::AuthError { code: "REGION_UNAVAILABLE".into(), message: "Could not enter the region".into() };
+                if let Ok(json) = serde_json::to_string(&msg) {
+                    let _ = ws_sender.send(Message::Text(json.into())).await;
+                }
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     // Send AuthOk
     let auth_ok = ServerMessage::AuthOk {
         session_id,
@@ -457,7 +473,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
     });
 
     #[allow(clippy::collapsible_if)]
-    if let Some(ref sim) = state.simulation {
+    if let Some((tick, entities)) = coordinator_snapshot {
+        let _ = replicator.send_authoritative_snapshot(&session_id, tick, &project_entities(&entities));
+    } else if let Some(ref sim) = state.simulation {
         if sim.region_id == effective_region_id {
             sim.register_player(ticket_data.actor_id, None);
             let entities = sim.get_all_entities();
@@ -504,12 +522,17 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
             ClientMessage::ResyncRequest { reason, .. } => {
                 debug!(%session_id, %reason, "Client requested resync");
                 state.metrics.record_client_resync(&reason);
-                if let Some(ref sim) = state.simulation {
+                let rep = state.get_or_create_replicator(session.region_id());
+                if let Some(worker) = state.coordinator.as_ref().and_then(|c| c.get_region(game_domain::RegionId(session.region_id()))) {
+                    if let Ok(Ok((tick, entities))) = tokio::time::timeout(AUTH_TIMEOUT, worker.replication_snapshot()).await {
+                        let _ = rep.send_authoritative_snapshot(&session_id, tick, &project_entities(&entities));
+                    }
+                } else if let Some(ref sim) = state.simulation {
                     let entities = sim.get_all_entities();
                     let current_tick = sim.current_tick();
-                    let _ = replicator.handle_resync(&session_id, current_tick, &entities);
+                    let _ = rep.handle_resync(&session_id, current_tick, &entities);
                 } else {
-                    let _ = replicator.handle_resync(&session_id, 0, &[]);
+                    let _ = rep.handle_resync(&session_id, 0, &[]);
                 }
             }
             ClientMessage::Command {
@@ -584,7 +607,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
                         1,
                         0,
                         0,
-                        1,
+                        coord.get_region(region_id).map_or(0, |region| region.epoch),
                         cmd_payload,
                     );
 
@@ -861,6 +884,21 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
     }
     outgoing_task.abort();
     info!(%session_id, "Session disconnected and cleaned up");
+}
+
+pub fn project_entities(entities: &[simulation_core::engine::ReplicatedEntity]) -> Vec<shared_protocol::EntityStateWire> {
+    entities.iter().map(|view| {
+        let e = &view.state;
+        shared_protocol::EntityStateWire {
+        id: e.id.0,
+        x: (e.position.x_millitile / 1000) as i32,
+        y: (e.position.y_millitile / 1000) as i32,
+        entity_type: view.kind.into(),
+        hp: e.health.as_ref().map(|h| h.current),
+        max_hp: e.health.as_ref().map(|h| h.max),
+        name: None,
+        }
+    }).collect()
 }
 
 fn make_prologue_sync_message(manager: &PrologueManager, actor_id: &Uuid) -> ServerMessage {

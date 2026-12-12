@@ -49,6 +49,14 @@ pub struct TickOutput {
     pub clock_status: ClockStatus,
     pub executed_npc_decisions: usize,
     pub durable_loot_intents: Vec<DurableLootIntent>,
+    #[serde(skip)]
+    pub replication: Vec<ReplicatedEntity>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReplicatedEntity {
+    pub state: game_domain::EntityStateDto,
+    pub kind: &'static str,
 }
 
 /// Summary report after executing a batch of headless simulation ticks.
@@ -173,6 +181,17 @@ impl SimulationEngine {
     #[must_use]
     pub fn get_command_status(&self, command_id: game_domain::CommandId) -> Option<CommandStatus> {
         self.deduplicator.get_status(command_id)
+    }
+
+    pub fn replication_entities(&mut self) -> Vec<ReplicatedEntity> {
+        self.world.export_canonical().entities.into_iter().map(|state| {
+            let kind = match self.world.get_entity(state.id) {
+                Some(entity) if self.world.world.get::<MonsterArchetype>(entity).is_some() => "monster",
+                _ if state.personality.is_some() => "npc",
+                _ => "player",
+            };
+            ReplicatedEntity { state, kind }
+        }).collect()
     }
 
     /// Spawns a basic actor entity with Position, Velocity, Health, and Personality components.
@@ -1325,6 +1344,7 @@ impl SimulationEngine {
             clock_status: self.clock.status,
             executed_npc_decisions,
             durable_loot_intents,
+            replication: Vec::new(),
         })
     }
 

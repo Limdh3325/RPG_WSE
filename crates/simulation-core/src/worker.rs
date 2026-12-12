@@ -22,7 +22,7 @@ use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::sync::oneshot;
 
 use crate::command::CommandEnvelope;
-use crate::engine::{DurableLootIntent, SimulationEngine, TickOutput};
+use crate::engine::{DurableLootIntent, ReplicatedEntity, SimulationEngine, TickOutput};
 
 /// Bounded channel capacities matching system specification.
 pub const COMMAND_CHANNEL_CAPACITY: usize = 4096;
@@ -53,6 +53,8 @@ pub struct PersistenceAck {
     pub reason: Option<String>,
 }
 
+pub type ReplicationSnapshot = (u64, Vec<ReplicatedEntity>);
+
 /// Control message sent from Coordinator/Router to Region Worker.
 #[derive(Debug)]
 pub enum ControlMessage {
@@ -63,6 +65,8 @@ pub enum ControlMessage {
     ShutdownDrain(oneshot::Sender<Vec<DurableLootIntent>>),
     DrainIntents(oneshot::Sender<Vec<DurableLootIntent>>),
     CaptureSnapshot(oneshot::Sender<game_domain::RegionStateDto>),
+    EnsurePlayer(game_domain::EntityId, oneshot::Sender<Result<ReplicationSnapshot, String>>),
+    ReplicationSnapshot(oneshot::Sender<ReplicationSnapshot>),
     SetTestTickDelay(Duration),
     InspectStatus(oneshot::Sender<RegionWorkerStatus>),
 }
@@ -119,6 +123,22 @@ impl RegionHandle {
         self.drained_intents.read().unwrap().clone()
     }
 
+    /// Create the actor at a tick boundary or recover the existing actor unchanged.
+    pub async fn ensure_player(&self, id: game_domain::EntityId) -> Result<ReplicationSnapshot, String> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(ControlMessage::EnsurePlayer(id, tx))
+            .await
+            .map_err(|e| e.to_string())?;
+        rx.await.map_err(|e| e.to_string())?
+    }
+
+    pub async fn replication_snapshot(&self) -> Result<ReplicationSnapshot, String> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx.send(ControlMessage::ReplicationSnapshot(tx)).await.map_err(|e| e.to_string())?;
+        rx.await.map_err(|e| e.to_string())
+    }
+
     /// Captures the canonical state snapshot from the worker asynchronously.
     pub async fn capture_snapshot(&self) -> Result<game_domain::RegionStateDto, String> {
         let (tx, rx) = oneshot::channel();
@@ -149,6 +169,7 @@ pub struct RegionWorker {
     test_tick_delay: Duration,
     drain_tx: Option<oneshot::Sender<Vec<DurableLootIntent>>>,
     drained_intents: Arc<RwLock<Vec<DurableLootIntent>>>,
+    ingress_seq: u64,
 }
 
 impl RegionWorker {
@@ -206,6 +227,7 @@ impl RegionWorker {
             test_tick_delay: Duration::ZERO,
             drain_tx: None,
             drained_intents,
+            ingress_seq: 0,
         };
 
         (worker, handle)
@@ -294,7 +316,10 @@ impl RegionWorker {
                 std::thread::sleep(self.test_tick_delay);
             }
             match self.engine.step_with_hooks(&mut *self.hooks) {
-                Ok(output) => {
+                Ok(mut output) => {
+                    if self.event_tx.is_some() {
+                        output.replication = self.engine.replication_entities();
+                    }
                     let step_duration = step_start.elapsed();
                     let step_duration_ms = step_duration.as_millis() as u64;
                     last_tick_duration_ms = step_duration_ms;
@@ -381,6 +406,30 @@ impl RegionWorker {
                     let intents = self.engine.drain_pending_loot_intents();
                     let _ = resp_tx.send(intents);
                 }
+                ControlMessage::EnsurePlayer(id, resp_tx) => {
+                    if resp_tx.is_closed() {
+                        continue;
+                    }
+                    let result = if self.engine.world.get_entity(id).is_some() {
+                        Ok(())
+                    } else {
+                        let grid = &self.engine.world.grid;
+                        let center = (i64::from(grid.width_tiles()) / 2, i64::from(grid.height_tiles()) / 2);
+                        let spawn = std::iter::once(center)
+                            .chain((0..i64::from(grid.height_tiles())).flat_map(|y| {
+                                (0..i64::from(grid.width_tiles())).map(move |x| (x, y))
+                            }))
+                            .find(|&(x, y)| grid.is_tile_walkable(x, y));
+                        match spawn {
+                            Some((x, y)) => self.engine.spawn_actor(id, x * 1000, y * 1000, 100).map_err(|e| e.to_string()),
+                            None => Err("no walkable spawn tile".into()),
+                        }
+                    };
+                    let _ = resp_tx.send(result.map(|()| (self.engine.world.meta.tick, self.engine.replication_entities())));
+                }
+                ControlMessage::ReplicationSnapshot(resp_tx) => {
+                    let _ = resp_tx.send((self.engine.world.meta.tick, self.engine.replication_entities()));
+                }
                 ControlMessage::CaptureSnapshot(resp_tx) => {
                     let snapshot = self.engine.world.export_canonical();
                     let _ = resp_tx.send(snapshot);
@@ -416,7 +465,7 @@ impl RegionWorker {
 
     /// Drains up to channel capacity of ingress commands and submits to engine.
     fn drain_ingress_commands(&mut self) {
-        while let Ok(cmd) = self.command_rx.try_recv() {
+        while let Ok(mut cmd) = self.command_rx.try_recv() {
             if cmd.ownership_epoch != self.epoch {
                 tracing::warn!(
                     region_id = %self.region_id.0,
@@ -425,6 +474,12 @@ impl RegionWorker {
                     "discarding command with stale ownership epoch"
                 );
                 continue;
+            }
+            // Wire commands carry no assigned tick; the worker owns that boundary.
+            if cmd.assigned_tick == 0 {
+                self.ingress_seq += 1;
+                cmd.assigned_tick = self.engine.clock.current_tick + 1;
+                cmd.ingress_seq = self.ingress_seq;
             }
             let _ = self.engine.submit_envelope(cmd);
         }

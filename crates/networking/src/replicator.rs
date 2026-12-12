@@ -4,15 +4,22 @@ use observability::WseMetricsRegistry;
 use shared_protocol::{EntityStateWire, ServerMessage};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use tracing::{debug, warn};
 use uuid::Uuid;
+
+struct SessionBaseline {
+    id: Uuid,
+    tick: u64,
+    visible: HashSet<Uuid>,
+}
 
 pub struct RegionReplicator {
     pub region_id: Uuid,
     pub sessions: Arc<RwLock<HashMap<Uuid, SharedSession>>>,
     /// Tracks which entity IDs are currently visible to each session
-    session_visible: Arc<RwLock<HashMap<Uuid, HashSet<Uuid>>>>,
+    session_visible: Arc<RwLock<HashMap<Uuid, SessionBaseline>>>,
+    replication_tick: Mutex<Option<u64>>,
     /// Tracks previous entity states to detect movements and property changes
     last_known_states: Arc<RwLock<HashMap<Uuid, EntityStateWire>>>,
     pub world_revision: AtomicU64,
@@ -24,6 +31,7 @@ impl RegionReplicator {
             region_id,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             session_visible: Arc::new(RwLock::new(HashMap::new())),
+            replication_tick: Mutex::new(None),
             last_known_states: Arc::new(RwLock::new(HashMap::new())),
             world_revision: AtomicU64::new(1),
         }
@@ -77,6 +85,33 @@ impl RegionReplicator {
         region_tick: u64,
         all_entities: &[EntityStateWire],
     ) -> Result<(), SessionError> {
+        let _guard = self.replication_tick.lock().unwrap();
+        self.send_snapshot(session_id, region_tick, all_entities, true)
+    }
+
+    pub fn send_authoritative_snapshot(
+        &self,
+        session_id: &Uuid,
+        region_tick: u64,
+        all_entities: &[EntityStateWire],
+    ) -> Result<(), SessionError> {
+        let latest = self.replication_tick.lock().unwrap();
+        if let Some(tick) = *latest && tick > region_tick {
+            let mut entities: Vec<_> = self.last_known_states.read().unwrap().values().cloned().collect();
+            entities.sort_unstable_by_key(|e| e.id);
+            self.send_snapshot(session_id, tick, &entities, false)
+        } else {
+            self.send_snapshot(session_id, region_tick, all_entities, false)
+        }
+    }
+
+    fn send_snapshot(
+        &self,
+        session_id: &Uuid,
+        region_tick: u64,
+        all_entities: &[EntityStateWire],
+        seed_cache: bool,
+    ) -> Result<(), SessionError> {
         let session = {
             let sessions = self
                 .sessions
@@ -100,15 +135,7 @@ impl RegionReplicator {
         let filtered_entities = AoiFilter::filter_entities(vx, vy, all_entities);
         let visible_ids: HashSet<Uuid> = filtered_entities.iter().map(|e| e.id).collect();
 
-        {
-            let mut vis = self
-                .session_visible
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            vis.insert(*session_id, visible_ids);
-        }
-
-        {
+        if seed_cache {
             let mut state_cache = self
                 .last_known_states
                 .write()
@@ -129,6 +156,12 @@ impl RegionReplicator {
         };
 
         session.send_nonblocking(msg)?;
+        self.session_visible.write().unwrap().insert(*session_id, SessionBaseline {
+            id: snapshot_id,
+            tick: region_tick,
+            visible: visible_ids,
+        });
+        session.last_sent_delta_seq.store(0, Ordering::SeqCst);
         session.update_revision(revision);
         Ok(())
     }
@@ -136,6 +169,11 @@ impl RegionReplicator {
     /// Replicates state changes to all connected sessions for this tick.
     /// Uses AOI filtering, tracks enter/leave transitions, and isolates slow clients.
     pub fn broadcast_tick(&self, region_tick: u64, all_entities: &[EntityStateWire]) -> Vec<Uuid> {
+        let mut latest = self.replication_tick.lock().unwrap();
+        if latest.is_some_and(|tick| region_tick < tick) {
+            return Vec::new();
+        }
+        *latest = Some(region_tick);
         let revision = self.world_revision.fetch_add(1, Ordering::SeqCst) + 1;
         let sessions: Vec<SharedSession> = {
             let s = self
@@ -189,12 +227,14 @@ impl RegionReplicator {
                 .map(|e| e.id)
                 .collect();
 
-            let (entered, left) = {
+            let (baseline_id, entered, left) = {
                 let mut vis_lock = self
                     .session_visible
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let previously_visible = vis_lock.entry(session.session_id).or_default();
+                let Some(baseline) = vis_lock.get_mut(&session.session_id) else { continue; };
+                if region_tick <= baseline.tick { continue; }
+                let previously_visible = &mut baseline.visible;
 
                 let entered: Vec<EntityStateWire> = currently_in_aoi
                     .iter()
@@ -209,7 +249,7 @@ impl RegionReplicator {
                     .collect();
 
                 *previously_visible = currently_in_aoi.clone();
-                (entered, left)
+                (baseline.id, entered, left)
             };
 
             // Entity enters
@@ -247,7 +287,7 @@ impl RegionReplicator {
             if !session_changes.is_empty() {
                 let delta_seq = session.next_delta_seq();
                 let delta_msg = ServerMessage::StateDelta {
-                    baseline_id: session.session_id,
+                    baseline_id,
                     delta_seq,
                     region_tick,
                     changed: session_changes,
