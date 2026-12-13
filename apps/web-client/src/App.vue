@@ -454,6 +454,23 @@ function setCommandStatus(id: string, status: 'PENDING' | 'COMMITTED' | 'REJECTE
 
 const claimedReceipts = loadClaimedReceipts();
 
+async function fetchDefaultRegionId(): Promise<string> {
+  const protocol = typeof window !== 'undefined' && window.location.protocol ? window.location.protocol : 'http:';
+  const host = typeof window !== 'undefined' && window.location.host ? window.location.host : 'localhost:8000';
+  try {
+    const res = await fetch(`${protocol}//${host}/api/v1/regions/default`);
+    if (res.ok) {
+      const data = await res.json();
+      if (typeof data?.region_id === 'string' && data.region_id.length > 0) {
+        return data.region_id;
+      }
+    }
+  } catch {
+    // Fallback to default region ID when endpoint is unavailable
+  }
+  return DEFAULT_REGION_ID;
+}
+
 async function fetchWsTicket(account: string, actor: string, region: string): Promise<string> {
   const protocol = typeof window !== 'undefined' && window.location.protocol ? window.location.protocol : 'http:';
   const host = typeof window !== 'undefined' && window.location.host ? window.location.host : 'localhost:8000';
@@ -508,7 +525,8 @@ async function handleConnect() {
     addLog('Requesting fresh one-time auth ticket from server...', 'info');
     const validActor = ensureUuid(actorId.value);
     actorId.value = validActor;
-    const validRegion = ensureUuid(regionId.value || DEFAULT_REGION_ID);
+    const resolvedRegion = await fetchDefaultRegionId();
+    const validRegion = ensureUuid(resolvedRegion);
     activeTicket = await fetchWsTicket(DEFAULT_ACCOUNT_ID, validActor, validRegion);
     addLog('Auth ticket issued successfully from server.', 'info');
   } catch (err: any) {
@@ -538,6 +556,8 @@ async function handleConnect() {
       connectionStatusText.value = state.toUpperCase();
     } else {
       isConnected.value = false;
+      entities.value.clear();
+      regionId.value = '';
       connectionStatus.value = 'DISCONNECTED';
       connectionStatusText.value = 'DISCONNECTED';
     }
@@ -555,6 +575,7 @@ async function handleConnect() {
   });
 
   client.on('auth_error', (payload) => {
+    regionId.value = '';
     connectionStatus.value = 'ERROR';
     connectionStatusText.value = 'AUTH_ERROR';
     addLog(`Auth failed: [${payload.code}] ${payload.message}`, 'error');
@@ -664,6 +685,7 @@ function handleDisconnect() {
     client = null;
   }
   entities.value.clear();
+  regionId.value = '';
   isConnected.value = false;
   connectionStatus.value = 'DISCONNECTED';
   connectionStatusText.value = 'DISCONNECTED';
@@ -832,7 +854,7 @@ onMounted(() => {
   gameScene = new WorldGameScene();
 
   const config: Phaser.Types.Core.GameConfig = {
-    type: Phaser.AUTO,
+    type: Phaser.CANVAS,
     parent: 'phaser-container',
     width: container.clientWidth || 800,
     height: container.clientHeight || 600,
@@ -841,6 +863,10 @@ onMounted(() => {
   };
 
   phaserGame = new Phaser.Game(config);
+
+  (window as any).__WSE_DEBUG__ = {
+    getSceneEntities: () => gameScene?.getEntityPositions() ?? {},
+  };
 
   gameScene.init({
     localActorId: actorId.value,

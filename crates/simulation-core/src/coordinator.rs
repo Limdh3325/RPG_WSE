@@ -217,9 +217,15 @@ impl RegionCoordinator {
                 .ok_or(RouteError::UnknownRegion(region_id))?
         };
 
-        // 1. Check if region worker is stopped
+        // 1. Check if region worker is stopped or fenced
         if handle.is_stopped() {
             return Err(RouteError::RegionStopped(region_id));
+        }
+        if handle.is_fenced() {
+            return Err(RouteError::EpochMismatch {
+                region_id,
+                expected: handle.epoch,
+            });
         }
 
         // 2. Validate Command Epoch matches Region Worker Epoch
@@ -264,6 +270,15 @@ impl RegionCoordinator {
             .ack_tx
             .try_send(ack)
             .map_err(|e| CoordinatorError::WorkerCommunication(e.to_string()))
+    }
+
+    /// Fences a region worker so it stops accepting commands and replicating ticks.
+    pub fn fence_region(&self, region_id: RegionId) -> Result<(), CoordinatorError> {
+        let handle = self
+            .get_region(region_id)
+            .ok_or(CoordinatorError::UnknownRegion(region_id))?;
+        handle.fence();
+        Ok(())
     }
 
     /// Pauses simulation ticks for a specific region.

@@ -22,7 +22,7 @@ use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::sync::oneshot;
 
 use crate::command::CommandEnvelope;
-use crate::engine::{DurableLootIntent, SimulationEngine, TickOutput};
+use crate::engine::{DurableLootIntent, ReplicatedEntity, SimulationEngine, TickOutput};
 
 /// Bounded channel capacities matching system specification.
 pub const COMMAND_CHANNEL_CAPACITY: usize = 4096;
@@ -53,6 +53,8 @@ pub struct PersistenceAck {
     pub reason: Option<String>,
 }
 
+pub type ReplicationSnapshot = (u64, Vec<ReplicatedEntity>);
+
 /// Control message sent from Coordinator/Router to Region Worker.
 #[derive(Debug)]
 pub enum ControlMessage {
@@ -63,6 +65,8 @@ pub enum ControlMessage {
     ShutdownDrain(oneshot::Sender<Vec<DurableLootIntent>>),
     DrainIntents(oneshot::Sender<Vec<DurableLootIntent>>),
     CaptureSnapshot(oneshot::Sender<game_domain::RegionStateDto>),
+    EnsurePlayer(game_domain::EntityId, oneshot::Sender<Result<ReplicationSnapshot, String>>),
+    ReplicationSnapshot(oneshot::Sender<ReplicationSnapshot>),
     SetTestTickDelay(Duration),
     InspectStatus(oneshot::Sender<RegionWorkerStatus>),
 }
@@ -90,6 +94,7 @@ pub struct RegionHandle {
     pub status: Arc<RwLock<RegionStatus>>,
     pub health: Arc<RwLock<RegionHealth>>,
     pub is_shutdown: Arc<AtomicBool>,
+    pub is_fenced: Arc<AtomicBool>,
     drained_intents: Arc<RwLock<Vec<DurableLootIntent>>>,
 }
 
@@ -114,9 +119,43 @@ impl RegionHandle {
         self.is_shutdown.load(Ordering::Relaxed)
     }
 
+    /// Fences this region worker so it stops accepting commands and replicating ticks.
+    pub fn fence(&self) {
+        self.is_fenced.store(true, Ordering::SeqCst);
+        let _ = self.control_tx.try_send(ControlMessage::Pause);
+    }
+
+    /// Checks if this region worker has been fenced due to lease loss or epoch mismatch.
+    pub fn is_fenced(&self) -> bool {
+        self.is_fenced.load(Ordering::SeqCst)
+    }
+
     /// Returns all unacknowledged durable loot intents extracted during shutdown.
     pub fn drained_intents(&self) -> Vec<DurableLootIntent> {
         self.drained_intents.read().unwrap().clone()
+    }
+
+    /// Create the actor at a tick boundary or recover the existing actor unchanged.
+    pub async fn ensure_player(&self, id: game_domain::EntityId) -> Result<ReplicationSnapshot, String> {
+        if self.is_fenced() {
+            return Err("region lease fenced".into());
+        }
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(ControlMessage::EnsurePlayer(id, tx))
+            .await
+            .map_err(|e| e.to_string())?
+        ;
+        rx.await.map_err(|e| e.to_string())?
+    }
+
+    pub async fn replication_snapshot(&self) -> Result<ReplicationSnapshot, String> {
+        if self.is_fenced() {
+            return Err("region lease fenced".into());
+        }
+        let (tx, rx) = oneshot::channel();
+        self.control_tx.send(ControlMessage::ReplicationSnapshot(tx)).await.map_err(|e| e.to_string())?;
+        rx.await.map_err(|e| e.to_string())
     }
 
     /// Captures the canonical state snapshot from the worker asynchronously.
@@ -138,6 +177,7 @@ pub struct RegionWorker {
     status: Arc<RwLock<RegionStatus>>,
     health: Arc<RwLock<RegionHealth>>,
     is_shutdown: Arc<AtomicBool>,
+    is_fenced: Arc<AtomicBool>,
     engine: SimulationEngine,
     control_rx: Receiver<ControlMessage>,
     ack_rx: Receiver<PersistenceAck>,
@@ -149,6 +189,7 @@ pub struct RegionWorker {
     test_tick_delay: Duration,
     drain_tx: Option<oneshot::Sender<Vec<DurableLootIntent>>>,
     drained_intents: Arc<RwLock<Vec<DurableLootIntent>>>,
+    ingress_seq: u64,
 }
 
 impl RegionWorker {
@@ -168,6 +209,7 @@ impl RegionWorker {
         let status = Arc::new(RwLock::new(RegionStatus::Loading));
         let health = Arc::new(RwLock::new(RegionHealth::Healthy));
         let is_shutdown = Arc::new(AtomicBool::new(false));
+        let is_fenced = Arc::new(AtomicBool::new(false));
 
         let width = map_grid.width_tiles();
         let height = map_grid.height_tiles();
@@ -186,6 +228,7 @@ impl RegionWorker {
             status: Arc::clone(&status),
             health: Arc::clone(&health),
             is_shutdown: Arc::clone(&is_shutdown),
+            is_fenced: Arc::clone(&is_fenced),
             drained_intents: Arc::clone(&drained_intents),
         };
 
@@ -195,6 +238,7 @@ impl RegionWorker {
             status,
             health,
             is_shutdown,
+            is_fenced,
             engine,
             control_rx,
             ack_rx,
@@ -206,6 +250,7 @@ impl RegionWorker {
             test_tick_delay: Duration::ZERO,
             drain_tx: None,
             drained_intents,
+            ingress_seq: 0,
         };
 
         (worker, handle)
@@ -274,7 +319,8 @@ impl RegionWorker {
             }
 
             let current_status = *self.status.read().unwrap();
-            if current_status == RegionStatus::Paused {
+            if current_status == RegionStatus::Paused || self.is_fenced.load(Ordering::SeqCst) {
+                while self.command_rx.try_recv().is_ok() {}
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
@@ -294,7 +340,10 @@ impl RegionWorker {
                 std::thread::sleep(self.test_tick_delay);
             }
             match self.engine.step_with_hooks(&mut *self.hooks) {
-                Ok(output) => {
+                Ok(mut output) => {
+                    if self.event_tx.is_some() {
+                        output.replication = self.engine.replication_entities();
+                    }
                     let step_duration = step_start.elapsed();
                     let step_duration_ms = step_duration.as_millis() as u64;
                     last_tick_duration_ms = step_duration_ms;
@@ -318,8 +367,10 @@ impl RegionWorker {
                     }
 
                     // Optional event emission / replication stream
-                    if let Some(ref tx) = self.event_tx {
-                        let _ = tx.try_send(output);
+                    if !self.is_fenced.load(Ordering::SeqCst) {
+                        if let Some(ref tx) = self.event_tx {
+                            let _ = tx.try_send(output);
+                        }
                     }
                 }
                 Err(err) => {
@@ -381,6 +432,35 @@ impl RegionWorker {
                     let intents = self.engine.drain_pending_loot_intents();
                     let _ = resp_tx.send(intents);
                 }
+                ControlMessage::EnsurePlayer(id, resp_tx) => {
+                    if resp_tx.is_closed() {
+                        continue;
+                    }
+                    if self.is_fenced.load(Ordering::SeqCst) {
+                        let _ = resp_tx.send(Err("region lease fenced".into()));
+                        continue;
+                    }
+                    let result = if self.engine.world.get_entity(id).is_some() {
+                        self.engine.ensure_actor_components(id);
+                        Ok(())
+                    } else {
+                        let grid = &self.engine.world.grid;
+                        let center = (i64::from(grid.width_tiles()) / 2, i64::from(grid.height_tiles()) / 2);
+                        let spawn = std::iter::once(center)
+                            .chain((0..i64::from(grid.height_tiles())).flat_map(|y| {
+                                (0..i64::from(grid.width_tiles())).map(move |x| (x, y))
+                            }))
+                            .find(|&(x, y)| grid.is_tile_walkable(x, y));
+                        match spawn {
+                            Some((x, y)) => self.engine.spawn_actor(id, x * 1000, y * 1000, 100).map_err(|e| e.to_string()),
+                            None => Err("no walkable spawn tile".into()),
+                        }
+                    };
+                    let _ = resp_tx.send(result.map(|()| (self.engine.world.meta.tick, self.engine.replication_entities())));
+                }
+                ControlMessage::ReplicationSnapshot(resp_tx) => {
+                    let _ = resp_tx.send((self.engine.world.meta.tick, self.engine.replication_entities()));
+                }
                 ControlMessage::CaptureSnapshot(resp_tx) => {
                     let snapshot = self.engine.world.export_canonical();
                     let _ = resp_tx.send(snapshot);
@@ -416,7 +496,7 @@ impl RegionWorker {
 
     /// Drains up to channel capacity of ingress commands and submits to engine.
     fn drain_ingress_commands(&mut self) {
-        while let Ok(cmd) = self.command_rx.try_recv() {
+        while let Ok(mut cmd) = self.command_rx.try_recv() {
             if cmd.ownership_epoch != self.epoch {
                 tracing::warn!(
                     region_id = %self.region_id.0,
@@ -425,6 +505,12 @@ impl RegionWorker {
                     "discarding command with stale ownership epoch"
                 );
                 continue;
+            }
+            // Wire commands carry no assigned tick; the worker owns that boundary.
+            if cmd.assigned_tick == 0 {
+                self.ingress_seq += 1;
+                cmd.assigned_tick = self.engine.clock.current_tick + 1;
+                cmd.ingress_seq = self.ingress_seq;
             }
             let _ = self.engine.submit_envelope(cmd);
         }

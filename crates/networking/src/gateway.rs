@@ -57,6 +57,7 @@ pub struct GatewayState {
     pub metrics: Arc<WseMetricsRegistry>,
     pub is_draining: Arc<AtomicBool>,
     pub admin_token: Arc<RwLock<Option<String>>>,
+    pub default_settlement_region_id: Uuid,
 }
 
 impl GatewayState {
@@ -82,7 +83,13 @@ impl GatewayState {
             metrics: Arc::new(WseMetricsRegistry::global().clone()),
             is_draining: Arc::new(AtomicBool::new(false)),
             admin_token: Arc::new(RwLock::new(std::env::var("WSE_ADMIN_TOKEN").ok())),
+            default_settlement_region_id: DEFAULT_SHARED_SETTLEMENT_REGION_ID,
         }
+    }
+
+    pub fn with_default_settlement_region(mut self, region_id: Uuid) -> Self {
+        self.default_settlement_region_id = region_id;
+        self
     }
 
     pub fn with_admin_token(self, token: impl Into<String>) -> Self {
@@ -161,6 +168,7 @@ pub fn create_gateway_router(state: Arc<GatewayState>) -> Router {
         .route("/health/ready", get(health_ready_handler))
         .route("/api/v1/admin/drain", post(admin_drain_handler))
         .route("/api/v1/ws-tickets", post(issue_ticket_handler))
+        .route("/api/v1/regions/default", get(default_region_handler))
         .route("/api/v1/regions/{id}/status", get(region_status_handler))
         .route("/metrics", get(metrics_handler))
         .route("/ws", get(ws_upgrade_handler))
@@ -241,6 +249,12 @@ async fn metrics_handler(State(state): State<Arc<GatewayState>>) -> impl IntoRes
         [(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
         body,
     )
+}
+
+async fn default_region_handler(State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "region_id": state.default_settlement_region_id,
+    }))
 }
 
 async fn region_status_handler(
@@ -400,7 +414,13 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
         if prologue.is_completed(&ticket_data.actor_id) {
             let target = prologue
                 .get_completed_target_region(&ticket_data.actor_id)
-                .unwrap_or(DEFAULT_SHARED_SETTLEMENT_REGION_ID);
+                .filter(|id| {
+                    state
+                        .coordinator
+                        .as_ref()
+                        .is_none_or(|c| c.get_region(game_domain::RegionId(*id)).is_some())
+                })
+                .unwrap_or(state.default_settlement_region_id);
             info!(
                 actor_id = %ticket_data.actor_id,
                 ticket_region = %ticket_data.region_id,
@@ -423,6 +443,35 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
         effective_region_id,
         server_tx.clone(),
     ));
+
+    let coordinator_snapshot = if let Some(ref coord) = state.coordinator {
+        let Some(worker) = coord.get_region(game_domain::RegionId(effective_region_id)) else {
+            warn!(%session_id, region_id = %effective_region_id, "Requested region worker is unavailable");
+            let msg = ServerMessage::AuthError {
+                code: "REGION_UNAVAILABLE".into(),
+                message: "Requested region is unavailable".into(),
+            };
+            if let Ok(json) = serde_json::to_string(&msg) {
+                let _ = ws_sender.send(Message::Text(json.into())).await;
+            }
+            let _ = ws_sender.close().await;
+            return;
+        };
+        match tokio::time::timeout(AUTH_TIMEOUT, worker.ensure_player(game_domain::EntityId(ticket_data.actor_id))).await {
+            Ok(Ok(snapshot)) => Some(snapshot),
+            result => {
+                warn!(?result, %session_id, "Could not attach actor to region");
+                let msg = ServerMessage::AuthError { code: "REGION_UNAVAILABLE".into(), message: "Could not enter the region".into() };
+                if let Ok(json) = serde_json::to_string(&msg) {
+                    let _ = ws_sender.send(Message::Text(json.into())).await;
+                }
+                let _ = ws_sender.close().await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
 
     // Send AuthOk
     let auth_ok = ServerMessage::AuthOk {
@@ -457,7 +506,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
     });
 
     #[allow(clippy::collapsible_if)]
-    if let Some(ref sim) = state.simulation {
+    if let Some((tick, entities)) = coordinator_snapshot {
+        let _ = replicator.send_authoritative_snapshot(&session_id, tick, &project_entities(&entities));
+    } else if let Some(ref sim) = state.simulation {
         if sim.region_id == effective_region_id {
             sim.register_player(ticket_data.actor_id, None);
             let entities = sim.get_all_entities();
@@ -504,12 +555,48 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
             ClientMessage::ResyncRequest { reason, .. } => {
                 debug!(%session_id, %reason, "Client requested resync");
                 state.metrics.record_client_resync(&reason);
-                if let Some(ref sim) = state.simulation {
+                let rep = state.get_or_create_replicator(session.region_id());
+                if let Some(ref coord) = state.coordinator {
+                    let Some(worker) = coord.get_region(game_domain::RegionId(session.region_id())) else {
+                        warn!(%session_id, region_id = %session.region_id(), "Resync failed: region worker missing; closing session");
+                        break;
+                    };
+                    if worker.is_fenced() {
+                        warn!(%session_id, region_id = %session.region_id(), "Resync failed: region lease fenced; closing session");
+                        break;
+                    }
+                    match tokio::time::timeout(AUTH_TIMEOUT, worker.replication_snapshot()).await {
+                        Ok(Ok((tick, entities))) => {
+                            if let Err(err) = rep.send_authoritative_snapshot(&session_id, tick, &project_entities(&entities)) {
+                                warn!(%session_id, ?err, "Resync snapshot delivery failed; closing session");
+                                break;
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            warn!(%session_id, %err, "Worker rejected resync snapshot; closing session");
+                            break;
+                        }
+                        Err(_) => {
+                            warn!(%session_id, "Resync snapshot query timed out");
+                            if session
+                                .send_nonblocking(ServerMessage::ResyncRequired {
+                                    reason: "resync_timeout".into(),
+                                    current_revision: rep.world_revision(),
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                } else if let Some(ref sim) = state.simulation {
                     let entities = sim.get_all_entities();
                     let current_tick = sim.current_tick();
-                    let _ = replicator.handle_resync(&session_id, current_tick, &entities);
-                } else {
-                    let _ = replicator.handle_resync(&session_id, 0, &[]);
+                    if rep.handle_resync(&session_id, current_tick, &entities).is_err() {
+                        break;
+                    }
+                } else if rep.handle_resync(&session_id, 0, &[]).is_err() {
+                    break;
                 }
             }
             ClientMessage::Command {
@@ -555,9 +642,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
                 // Dispatch to RegionCoordinator, engine simulation, or command channel
                 if let Some(ref coord) = state.coordinator {
                     let cmd_payload = match payload {
-                        WireCommandPayload::Move { target_x, target_y } => {
-                            CommandPayload::Move { target_x, target_y }
-                        }
+                        WireCommandPayload::Move { target_x, target_y } => CommandPayload::Move {
+                            target_x: target_x.saturating_mul(1000),
+                            target_y: target_y.saturating_mul(1000),
+                        },
                         WireCommandPayload::SetVelocity { dx, dy } => {
                             CommandPayload::SetVelocity { dx, dy }
                         }
@@ -584,7 +672,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
                         1,
                         0,
                         0,
-                        1,
+                        coord.get_region(region_id).map_or(0, |region| region.epoch),
                         cmd_payload,
                     );
 
@@ -779,19 +867,22 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
                 let _ = session.send_nonblocking(sync);
             }
             ClientMessage::PrologueRequestTransfer { target_region_id } => {
-                let mut manager = state
-                    .prologue_manager
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                // Enforce authoritative shared settlement region (prevent arbitrary client destination hijacking)
                 let target = target_region_id
-                    .filter(|&id| id == DEFAULT_SHARED_SETTLEMENT_REGION_ID)
-                    .unwrap_or(DEFAULT_SHARED_SETTLEMENT_REGION_ID);
+                    .filter(|&id| id == state.default_settlement_region_id)
+                    .unwrap_or(state.default_settlement_region_id);
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
-                let exec = manager.transfer_to_shared_world(session.actor_id, target, now_ms);
+                let (exec, sync) = {
+                    let mut manager = state
+                        .prologue_manager
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let exec = manager.transfer_to_shared_world(session.actor_id, target, now_ms);
+                    let sync = make_prologue_sync_message(&manager, &session.actor_id);
+                    (exec, sync)
+                };
                 match exec {
                     Ok(record) => {
                         let rewards_wire = record
@@ -826,7 +917,30 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
                             session.set_region_id(target);
                             let new_rep = state.get_or_create_replicator(target);
                             new_rep.add_session(session.clone());
-                            let _ = new_rep.send_initial_snapshot(&session.session_id, 1, &[]);
+                            if let Some(ref coord) = state.coordinator {
+                                let Some(worker) = coord.get_region(game_domain::RegionId(target)) else {
+                                    warn!(%session_id, region_id = %target, "Target transfer region worker unavailable; closing session");
+                                    break;
+                                };
+                                if worker.is_fenced() {
+                                    warn!(%session_id, region_id = %target, "Target transfer region worker fenced; closing session");
+                                    break;
+                                }
+                                match tokio::time::timeout(AUTH_TIMEOUT, worker.ensure_player(game_domain::EntityId(session.actor_id))).await {
+                                    Ok(Ok((tick, entities))) => {
+                                        if let Err(err) = new_rep.send_authoritative_snapshot(&session.session_id, tick, &project_entities(&entities)) {
+                                            warn!(?err, %session_id, "Failed to send transfer snapshot; closing session");
+                                            break;
+                                        }
+                                    }
+                                    result => {
+                                        warn!(?result, %session_id, "Failed to attach actor to transfer region; closing session");
+                                        break;
+                                    }
+                                }
+                            } else {
+                                let _ = new_rep.send_initial_snapshot(&session.session_id, 1, &[]);
+                            }
                             info!(
                                 %session_id,
                                 from_region = %current_region,
@@ -839,7 +953,6 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
                         warn!(%session_id, ?e, "Failed to complete prologue transfer");
                     }
                 }
-                let sync = make_prologue_sync_message(&manager, &session.actor_id);
                 let _ = session.send_nonblocking(sync);
             }
         }
@@ -861,6 +974,21 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
     }
     outgoing_task.abort();
     info!(%session_id, "Session disconnected and cleaned up");
+}
+
+pub fn project_entities(entities: &[simulation_core::engine::ReplicatedEntity]) -> Vec<shared_protocol::EntityStateWire> {
+    entities.iter().map(|view| {
+        let e = &view.state;
+        shared_protocol::EntityStateWire {
+        id: e.id.0,
+        x: (e.position.x_millitile / 1000) as i32,
+        y: (e.position.y_millitile / 1000) as i32,
+        entity_type: view.kind.into(),
+        hp: e.health.as_ref().map(|h| h.current),
+        max_hp: e.health.as_ref().map(|h| h.max),
+        name: None,
+        }
+    }).collect()
 }
 
 fn make_prologue_sync_message(manager: &PrologueManager, actor_id: &Uuid) -> ServerMessage {

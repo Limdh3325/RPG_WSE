@@ -1,15 +1,33 @@
 import Phaser from 'phaser';
 import type { EntityStateWire } from '../network/protocol.js';
+import { stepInterpolatedPosition } from './interpolation.js';
 
 export interface GameSceneCallbacks {
   onTileClick?: (worldX: number, worldY: number) => void;
   onEntityClick?: (entityId: string, entityType: string) => void;
 }
 
+export interface SceneEntityPosition {
+  x: number;
+  y: number;
+  targetX: number;
+  targetY: number;
+}
+
 export class WorldGameScene extends Phaser.Scene {
-  private entitySprites = new Map<string, { container: Phaser.GameObjects.Container; hpBar: Phaser.GameObjects.Graphics }>();
+  private entitySprites = new Map<
+    string,
+    {
+      container: Phaser.GameObjects.Container;
+      hpBar: Phaser.GameObjects.Graphics;
+      targetX: number;
+      targetY: number;
+    }
+  >();
   private localActorId = '';
   private callbacks: GameSceneCallbacks = {};
+  private isSceneReady = false;
+  private pendingEntities: { entities: Map<string, EntityStateWire>; localActorId: string } | null = null;
   private gridGraphics: Phaser.GameObjects.Graphics | null = null;
   private cursors: Phaser.Types.Input.Keyboard.CursorKeys | null = null;
   private wasdKeys: { W: Phaser.Input.Keyboard.Key; A: Phaser.Input.Keyboard.Key; S: Phaser.Input.Keyboard.Key; D: Phaser.Input.Keyboard.Key } | null = null;
@@ -51,9 +69,27 @@ export class WorldGameScene extends Phaser.Scene {
     // Camera limits
     this.cameras.main.setBounds(-1000, -1000, 4000, 4000);
     this.cameras.main.setBackgroundColor('#161b22');
+
+    this.isSceneReady = true;
+    if (this.pendingEntities) {
+      const pending = this.pendingEntities;
+      this.pendingEntities = null;
+      this.updateEntities(pending.entities, pending.localActorId);
+    }
   }
 
-  public update(): void {
+  public update(_time: number = 0, delta: number = 16): void {
+    for (const entry of this.entitySprites.values()) {
+      const next = stepInterpolatedPosition(
+        entry.container.x,
+        entry.container.y,
+        entry.targetX,
+        entry.targetY,
+        delta,
+      );
+      entry.container.setPosition(next.x, next.y);
+    }
+
     const camSpeed = 8;
     if (this.cursors && this.wasdKeys) {
       if (this.cursors.left.isDown || this.wasdKeys.A.isDown) {
@@ -72,6 +108,13 @@ export class WorldGameScene extends Phaser.Scene {
 
   public updateEntities(entities: Map<string, EntityStateWire>, localActorId: string): void {
     this.localActorId = localActorId;
+    if (!this.isSceneReady || !this.add || !this.cameras?.main) {
+      this.pendingEntities = {
+        entities: new Map(entities),
+        localActorId,
+      };
+      return;
+    }
     const currentIds = new Set(entities.keys());
 
     // Remove sprites no longer in entity map
@@ -126,12 +169,13 @@ export class WorldGameScene extends Phaser.Scene {
         const hpBar = this.add.graphics();
         container.add(hpBar);
 
-        entry = { container, hpBar };
+        entry = { container, hpBar, targetX: ent.x, targetY: ent.y };
         this.entitySprites.set(id, entry);
       }
 
-      // Smooth interpolation or direct snap to new position
-      entry.container.setPosition(ent.x, ent.y);
+      // Update interpolation target position
+      entry.targetX = ent.x;
+      entry.targetY = ent.y;
 
       // Redraw HP Bar
       entry.hpBar.clear();
@@ -185,7 +229,21 @@ export class WorldGameScene extends Phaser.Scene {
     this.localActorId = actorId;
   }
 
+  public getEntityPositions(): Record<string, SceneEntityPosition> {
+    const out: Record<string, SceneEntityPosition> = {};
+    for (const [id, entry] of this.entitySprites.entries()) {
+      out[id] = {
+        x: entry.container.x,
+        y: entry.container.y,
+        targetX: entry.targetX,
+        targetY: entry.targetY,
+      };
+    }
+    return out;
+  }
+
   public showDamageText(x: number, y: number, amount: number, isCrit: boolean = false): void {
+    if (!this.isSceneReady || !this.add || !this.tweens) return;
     const text = this.add.text(x, y - 10, `-${amount}`, {
       fontSize: isCrit ? '16px' : '13px',
       color: isCrit ? '#ff4d4f' : '#ff7875',
@@ -208,6 +266,7 @@ export class WorldGameScene extends Phaser.Scene {
   }
 
   public triggerHitEffect(entityId: string): void {
+    if (!this.isSceneReady || !this.tweens) return;
     const entry = this.entitySprites.get(entityId);
     if (!entry) return;
 
