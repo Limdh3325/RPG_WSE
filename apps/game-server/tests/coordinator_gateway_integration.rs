@@ -541,6 +541,73 @@ async fn test_gateway_rejects_commands_and_connections_when_region_lease_fenced(
     assert!(closed);
 }
 
+#[tokio::test]
+async fn test_gateway_closes_session_immediately_when_resync_worker_stopped() {
+    let coordinator = Arc::new(RegionCoordinator::new());
+    let region_id_uuid = Uuid::new_v4();
+    let region_id = RegionId(region_id_uuid);
+
+    coordinator
+        .spawn_region_configured(
+            region_id,
+            1,
+            ecs_components::grid::MapGrid::default_64x64(),
+            55,
+            None,
+            None,
+            Some(Duration::from_millis(20)),
+        )
+        .expect("spawn region");
+
+    let state = Arc::new(
+        GatewayState::default()
+            .with_coordinator(coordinator.clone())
+            .with_default_settlement_region(region_id_uuid),
+    );
+    let app = create_gateway_router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service())
+            .await
+            .unwrap();
+    });
+
+    let actor_id = Uuid::new_v4();
+    let ws_url = format!("ws://127.0.0.1:{}/ws", addr.port());
+    let mut ws = connect_actor(&state, &ws_url, region_id_uuid, actor_id, Uuid::new_v4()).await;
+    let _ = next_world_snapshot(&mut ws).await;
+
+    // Stop the worker so its control channel closes (Ok(Err(_)) on replication_snapshot)
+    coordinator.stop_region(region_id).expect("stop region");
+
+    let resync = ClientMessage::ResyncRequest {
+        reason: "worker_stopped".into(),
+        last_seen_revision: 0,
+    };
+    ws.send(Message::Text(serde_json::to_string(&resync).unwrap().into()))
+        .await
+        .unwrap();
+
+    let closed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match ws.next().await {
+                None | Some(Ok(Message::Close(_))) | Some(Err(_)) => return true,
+                Some(Ok(Message::Text(txt))) => {
+                    let msg: ServerMessage = serde_json::from_str(&txt).unwrap();
+                    if matches!(msg, ServerMessage::ResyncRequired { .. }) {
+                        panic!("must close session immediately on dead worker instead of sending ResyncRequired");
+                    }
+                }
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await
+    .expect("expected session to close immediately when worker stopped");
+    assert!(closed);
+}
+
 type ClientSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 

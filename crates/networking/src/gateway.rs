@@ -572,8 +572,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
                                 break;
                             }
                         }
-                        err => {
-                            warn!(%session_id, ?err, "Resync snapshot query failed or timed out");
+                        Ok(Err(err)) => {
+                            warn!(%session_id, %err, "Worker rejected resync snapshot; closing session");
+                            break;
+                        }
+                        Err(_) => {
+                            warn!(%session_id, "Resync snapshot query timed out");
                             if session
                                 .send_nonblocking(ServerMessage::ResyncRequired {
                                     reason: "resync_timeout".into(),
@@ -913,22 +917,26 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>) {
                             session.set_region_id(target);
                             let new_rep = state.get_or_create_replicator(target);
                             new_rep.add_session(session.clone());
-                            if let Some(worker) = state
-                                .coordinator
-                                .as_ref()
-                                .and_then(|c| c.get_region(game_domain::RegionId(target)))
-                            {
-                                if let Ok(Ok((tick, entities))) = tokio::time::timeout(
-                                    AUTH_TIMEOUT,
-                                    worker.ensure_player(game_domain::EntityId(session.actor_id)),
-                                )
-                                .await
-                                {
-                                    let _ = new_rep.send_authoritative_snapshot(
-                                        &session.session_id,
-                                        tick,
-                                        &project_entities(&entities),
-                                    );
+                            if let Some(ref coord) = state.coordinator {
+                                let Some(worker) = coord.get_region(game_domain::RegionId(target)) else {
+                                    warn!(%session_id, region_id = %target, "Target transfer region worker unavailable; closing session");
+                                    break;
+                                };
+                                if worker.is_fenced() {
+                                    warn!(%session_id, region_id = %target, "Target transfer region worker fenced; closing session");
+                                    break;
+                                }
+                                match tokio::time::timeout(AUTH_TIMEOUT, worker.ensure_player(game_domain::EntityId(session.actor_id))).await {
+                                    Ok(Ok((tick, entities))) => {
+                                        if let Err(err) = new_rep.send_authoritative_snapshot(&session.session_id, tick, &project_entities(&entities)) {
+                                            warn!(?err, %session_id, "Failed to send transfer snapshot; closing session");
+                                            break;
+                                        }
+                                    }
+                                    result => {
+                                        warn!(?result, %session_id, "Failed to attach actor to transfer region; closing session");
+                                        break;
+                                    }
                                 }
                             } else {
                                 let _ = new_rep.send_initial_snapshot(&session.session_id, 1, &[]);

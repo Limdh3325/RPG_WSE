@@ -472,4 +472,55 @@ describe('GameClient Network & Protocol Unit Tests (Rust shared-protocol v1 comp
     expect(ws.readyState).toBe(MockWebSocket.CLOSED);
     expect(client.getState()).toBe('disconnected');
   });
+
+  it('closes connection when repeated resync_required messages exceed maxResyncRetries', async () => {
+    const client = new GameClient({
+      wsUrl: 'ws://localhost:9000/ws',
+      ticket: 'valid_ticket',
+      resyncTimeoutMs: 500,
+      maxResyncRetries: 2,
+    });
+
+    const errors: any[] = [];
+    client.on('error', (err) => errors.push(err));
+
+    client.connect();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const ws = MockWebSocket.instances[0];
+
+    ws.receiveMessage({
+      type: 'auth_ok',
+      payload: {
+        session_id: 's1',
+        actor_id: 'a1',
+        region_id: 'r1',
+        protocol_version: 1,
+      },
+    });
+    ws.receiveMessage({
+      type: 'world_snapshot',
+      payload: {
+        snapshot_id: 'snap-1',
+        world_revision: 10,
+        region_tick: 100,
+        entities: [],
+      },
+    });
+
+    // Server repeatedly responds with resync_required instead of world_snapshot
+    for (let i = 0; i < 4; i++) {
+      if (ws.readyState === MockWebSocket.CLOSED) break;
+      ws.receiveMessage({
+        type: 'resync_required',
+        payload: {
+          reason: 'resync_timeout',
+          current_revision: 10,
+        },
+      });
+    }
+
+    expect(errors.length).toBeGreaterThanOrEqual(1);
+    expect(ws.readyState).toBe(MockWebSocket.CLOSED);
+    expect(client.getState()).toBe('disconnected');
+  });
 });

@@ -682,6 +682,7 @@ function handleDisconnect() {
     client = null;
   }
   entities.value.clear();
+  regionId.value = '';
   isConnected.value = false;
   connectionStatus.value = 'DISCONNECTED';
   connectionStatusText.value = 'DISCONNECTED';
@@ -850,7 +851,7 @@ onMounted(() => {
   gameScene = new WorldGameScene();
 
   const config: Phaser.Types.Core.GameConfig = {
-    type: Phaser.AUTO,
+    type: Phaser.CANVAS,
     parent: 'phaser-container',
     width: container.clientWidth || 800,
     height: container.clientHeight || 600,

@@ -83,8 +83,16 @@ def scenario(vite_url, backend_url):
 
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=os.environ.get('CHROME_BIN') or shutil.which('chromium'))
+        page_errors = []
+
+        def attach_error_listeners(page):
+            page.on('pageerror', lambda err: page_errors.append(f'pageerror: {err}'))
+            page.on('console', lambda msg: page_errors.append(f'console.error: {msg.text}') if msg.type == 'error' else None)
+
         context_a, context_b = browser.new_context(), browser.new_context()
         a, b = context_a.new_page(), context_b.new_page()
+        attach_error_listeners(a)
+        attach_error_listeners(b)
         observe(a, vite_url, actor_a, None)
         observe(b, vite_url, actor_b, actor_a)
         expect(position(a, actor_b)).to_have_text('(32, 32)')
@@ -107,6 +115,7 @@ def scenario(vite_url, backend_url):
 
         b.close()
         b = context_b.new_page()
+        attach_error_listeners(b)
         frames = observe(b, vite_url, actor_b, actor_a)
         snapshot = next(frame['payload'] for frame in frames if frame['type'] == 'world_snapshot')
         assert [(e['x'], e['y']) for e in snapshot['entities'] if e['id'] == actor_a] == [(42, 32)]
@@ -118,6 +127,7 @@ def scenario(vite_url, backend_url):
         expect(position(b, actor_a)).to_have_text('(32, 32)', timeout=12000)
         wait_scene_position(b, actor_a, 32, 32)
         wait_scene_position(a, actor_a, 32, 32)
+        assert not page_errors, f'browser console/page errors detected: {page_errors}'
         print('M1–M3: Vite proxy + Chromium x2 + Phaser scene interpolation; A (32,32) -> (42,32) -> (32,32); B held (32,32); reconnect baseline matched')
 
 

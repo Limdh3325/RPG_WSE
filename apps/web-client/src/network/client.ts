@@ -434,6 +434,16 @@ export class GameClient {
 
       case 'resync_required': {
         this.emit('resync_required', msg.payload);
+        const maxRetries = this.options.maxResyncRetries ?? 2;
+        if (this.resyncRetryCount >= maxRetries) {
+          this.clearResyncTimer();
+          this.awaitingSnapshot = false;
+          this.resyncRetryCount = 0;
+          this.emit('error', new Error(`Resync failed after ${maxRetries} retries (${msg.payload.reason})`));
+          this.ws?.close(4000, 'resync_retries_exhausted');
+          break;
+        }
+        this.resyncRetryCount += 1;
         this.sendResyncRequest(msg.payload.reason, true);
         break;
       }

@@ -26,6 +26,8 @@ export class WorldGameScene extends Phaser.Scene {
   >();
   private localActorId = '';
   private callbacks: GameSceneCallbacks = {};
+  private isSceneReady = false;
+  private pendingEntities: { entities: Map<string, EntityStateWire>; localActorId: string } | null = null;
   private gridGraphics: Phaser.GameObjects.Graphics | null = null;
   private cursors: Phaser.Types.Input.Keyboard.CursorKeys | null = null;
   private wasdKeys: { W: Phaser.Input.Keyboard.Key; A: Phaser.Input.Keyboard.Key; S: Phaser.Input.Keyboard.Key; D: Phaser.Input.Keyboard.Key } | null = null;
@@ -67,6 +69,13 @@ export class WorldGameScene extends Phaser.Scene {
     // Camera limits
     this.cameras.main.setBounds(-1000, -1000, 4000, 4000);
     this.cameras.main.setBackgroundColor('#161b22');
+
+    this.isSceneReady = true;
+    if (this.pendingEntities) {
+      const pending = this.pendingEntities;
+      this.pendingEntities = null;
+      this.updateEntities(pending.entities, pending.localActorId);
+    }
   }
 
   public update(_time: number = 0, delta: number = 16): void {
@@ -99,6 +108,13 @@ export class WorldGameScene extends Phaser.Scene {
 
   public updateEntities(entities: Map<string, EntityStateWire>, localActorId: string): void {
     this.localActorId = localActorId;
+    if (!this.isSceneReady || !this.add || !this.cameras?.main) {
+      this.pendingEntities = {
+        entities: new Map(entities),
+        localActorId,
+      };
+      return;
+    }
     const currentIds = new Set(entities.keys());
 
     // Remove sprites no longer in entity map
@@ -227,6 +243,7 @@ export class WorldGameScene extends Phaser.Scene {
   }
 
   public showDamageText(x: number, y: number, amount: number, isCrit: boolean = false): void {
+    if (!this.isSceneReady || !this.add || !this.tweens) return;
     const text = this.add.text(x, y - 10, `-${amount}`, {
       fontSize: isCrit ? '16px' : '13px',
       color: isCrit ? '#ff4d4f' : '#ff7875',
@@ -249,6 +266,7 @@ export class WorldGameScene extends Phaser.Scene {
   }
 
   public triggerHitEffect(entityId: string): void {
+    if (!this.isSceneReady || !this.tweens) return;
     const entry = this.entitySprites.get(entityId);
     if (!entry) return;
 
