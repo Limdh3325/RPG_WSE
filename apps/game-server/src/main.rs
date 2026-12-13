@@ -126,7 +126,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .expect("failed to spawn settlement region worker");
 
-    let state = Arc::new(GatewayState::default().with_coordinator(coordinator.clone()));
+    let state = Arc::new(
+        GatewayState::default()
+            .with_coordinator(coordinator.clone())
+            .with_default_settlement_region(settlement_region_id.0),
+    );
     let replicator = state.get_or_create_replicator(settlement_region_id.0);
     tokio::spawn(game_server::replicate_region_ticks(replicator, event_rx));
 
@@ -135,19 +139,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let lease_pool = pool.clone();
         let region_uuid = settlement_region_id.0;
         let lease_owner = owner_id.clone();
+        let lease_handle = region_handle.clone();
         let renew_secs = config.region.lease_renew_seconds.max(1);
         let lease_ttl = config.region.lease_seconds;
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(renew_secs));
+            let mut last_renewed_at = std::time::Instant::now();
             loop {
                 interval.tick().await;
-                match persistence::acquire_or_renew_lease(&lease_pool, region_uuid, &lease_owner, lease_ttl as i64).await {
-                    Ok(renewed_epoch) => {
-                        tracing::trace!(region_id = %region_uuid, epoch = renewed_epoch, "region lease renewed");
-                    }
-                    Err(e) => {
-                        tracing::error!(region_id = %region_uuid, error = %e, "failed to renew region lease");
-                    }
+                let outcome = persistence::acquire_or_renew_lease(
+                    &lease_pool,
+                    region_uuid,
+                    &lease_owner,
+                    lease_ttl as i64,
+                )
+                .await;
+                if !game_server::evaluate_lease_renewal(
+                    &lease_handle,
+                    epoch,
+                    lease_ttl,
+                    &mut last_renewed_at,
+                    outcome,
+                ) {
+                    break;
                 }
             }
         });
@@ -160,6 +174,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut interval = tokio::time::interval(Duration::from_secs(snapshot_secs));
             loop {
                 interval.tick().await;
+                if snapshot_handle.is_fenced() {
+                    break;
+                }
                 match snapshot_handle.capture_snapshot().await {
                     Ok(dto) => {
                         let snap_dto = persistence::SnapshotDto {

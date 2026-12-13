@@ -1,13 +1,29 @@
 import Phaser from 'phaser';
 import type { EntityStateWire } from '../network/protocol.js';
+import { stepInterpolatedPosition } from './interpolation.js';
 
 export interface GameSceneCallbacks {
   onTileClick?: (worldX: number, worldY: number) => void;
   onEntityClick?: (entityId: string, entityType: string) => void;
 }
 
+export interface SceneEntityPosition {
+  x: number;
+  y: number;
+  targetX: number;
+  targetY: number;
+}
+
 export class WorldGameScene extends Phaser.Scene {
-  private entitySprites = new Map<string, { container: Phaser.GameObjects.Container; hpBar: Phaser.GameObjects.Graphics }>();
+  private entitySprites = new Map<
+    string,
+    {
+      container: Phaser.GameObjects.Container;
+      hpBar: Phaser.GameObjects.Graphics;
+      targetX: number;
+      targetY: number;
+    }
+  >();
   private localActorId = '';
   private callbacks: GameSceneCallbacks = {};
   private gridGraphics: Phaser.GameObjects.Graphics | null = null;
@@ -53,7 +69,18 @@ export class WorldGameScene extends Phaser.Scene {
     this.cameras.main.setBackgroundColor('#161b22');
   }
 
-  public update(): void {
+  public update(_time: number = 0, delta: number = 16): void {
+    for (const entry of this.entitySprites.values()) {
+      const next = stepInterpolatedPosition(
+        entry.container.x,
+        entry.container.y,
+        entry.targetX,
+        entry.targetY,
+        delta,
+      );
+      entry.container.setPosition(next.x, next.y);
+    }
+
     const camSpeed = 8;
     if (this.cursors && this.wasdKeys) {
       if (this.cursors.left.isDown || this.wasdKeys.A.isDown) {
@@ -126,12 +153,13 @@ export class WorldGameScene extends Phaser.Scene {
         const hpBar = this.add.graphics();
         container.add(hpBar);
 
-        entry = { container, hpBar };
+        entry = { container, hpBar, targetX: ent.x, targetY: ent.y };
         this.entitySprites.set(id, entry);
       }
 
-      // Smooth interpolation or direct snap to new position
-      entry.container.setPosition(ent.x, ent.y);
+      // Update interpolation target position
+      entry.targetX = ent.x;
+      entry.targetY = ent.y;
 
       // Redraw HP Bar
       entry.hpBar.clear();
@@ -183,6 +211,19 @@ export class WorldGameScene extends Phaser.Scene {
 
   public setLocalActorId(actorId: string): void {
     this.localActorId = actorId;
+  }
+
+  public getEntityPositions(): Record<string, SceneEntityPosition> {
+    const out: Record<string, SceneEntityPosition> = {};
+    for (const [id, entry] of this.entitySprites.entries()) {
+      out[id] = {
+        x: entry.container.x,
+        y: entry.container.y,
+        targetX: entry.targetX,
+        targetY: entry.targetY,
+      };
+    }
+    return out;
   }
 
   public showDamageText(x: number, y: number, amount: number, isCrit: boolean = false): void {

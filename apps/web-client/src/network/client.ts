@@ -12,6 +12,8 @@ export interface GameClientOptions {
   ticket: string;
   autoReconnect?: boolean;
   heartbeatIntervalMs?: number;
+  resyncTimeoutMs?: number;
+  maxResyncRetries?: number;
 }
 
 export type EventCallback = (...args: any[]) => void;
@@ -43,6 +45,8 @@ export class GameClient {
   private lastSnapshotId: string | null = null;
   private lastDeltaSeq: number = 0;
   private awaitingSnapshot = false;
+  private resyncTimerId: any = null;
+  private resyncRetryCount = 0;
   private lastTick: number = 0;
   private lastRtt: number = 0;
 
@@ -50,6 +54,8 @@ export class GameClient {
     this.options = {
       autoReconnect: false,
       heartbeatIntervalMs: 5000,
+      resyncTimeoutMs: 2000,
+      maxResyncRetries: 2,
       ...options,
     };
   }
@@ -122,6 +128,9 @@ export class GameClient {
 
   public disconnect(): void {
     this.stopHeartbeat();
+    this.clearResyncTimer();
+    this.awaitingSnapshot = false;
+    this.resyncRetryCount = 0;
     if (this.ws) {
       this.ws.onopen = null;
       this.ws.onclose = null;
@@ -210,15 +219,47 @@ export class GameClient {
     });
   }
 
-  public sendResyncRequest(reason: string = 'client_manual_resync'): void {
-    if (this.awaitingSnapshot) return;
-    this.awaitingSnapshot = this.send({
+  public sendResyncRequest(reason: string = 'client_manual_resync', force: boolean = false): void {
+    if (!force && this.awaitingSnapshot) return;
+    const sent = this.send({
       type: 'resync_request',
       payload: {
         reason,
         last_seen_revision: this.worldRevision,
       },
     });
+    this.awaitingSnapshot = sent;
+    if (sent) {
+      this.scheduleResyncTimeout(reason);
+    }
+  }
+
+  private scheduleResyncTimeout(reason: string): void {
+    this.clearResyncTimer();
+    const timeoutMs = this.options.resyncTimeoutMs ?? 2000;
+    const maxRetries = this.options.maxResyncRetries ?? 2;
+    this.resyncTimerId = setTimeout(() => {
+      this.resyncTimerId = null;
+      if (!this.awaitingSnapshot) return;
+      if (this.resyncRetryCount < maxRetries) {
+        this.resyncRetryCount += 1;
+        this.sendResyncRequest(reason, true);
+      } else {
+        this.awaitingSnapshot = false;
+        this.resyncRetryCount = 0;
+        this.emit('error', new Error(`Resync failed after ${maxRetries} retries: ${reason}`));
+        if (this.ws) {
+          this.ws.close(4000, 'resync_timeout');
+        }
+      }
+    }, timeoutMs);
+  }
+
+  private clearResyncTimer(): void {
+    if (this.resyncTimerId) {
+      clearTimeout(this.resyncTimerId);
+      this.resyncTimerId = null;
+    }
   }
 
   public queryPrologueState(): void {
@@ -286,6 +327,9 @@ export class GameClient {
 
     this.ws.onclose = () => {
       this.stopHeartbeat();
+      this.clearResyncTimer();
+      this.awaitingSnapshot = false;
+      this.resyncRetryCount = 0;
       this.state = 'disconnected';
       this.emit('state_change', this.state);
     };
@@ -320,6 +364,8 @@ export class GameClient {
         this.lastSnapshotId = snapshot_id;
         this.lastDeltaSeq = 0;
         this.awaitingSnapshot = false;
+        this.resyncRetryCount = 0;
+        this.clearResyncTimer();
         this.lastTick = region_tick;
 
         // Auto-reply SnapshotAck
@@ -388,7 +434,7 @@ export class GameClient {
 
       case 'resync_required': {
         this.emit('resync_required', msg.payload);
-        this.sendResyncRequest(msg.payload.reason);
+        this.sendResyncRequest(msg.payload.reason, true);
         break;
       }
 

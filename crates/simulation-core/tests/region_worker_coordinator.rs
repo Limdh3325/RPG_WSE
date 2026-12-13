@@ -753,3 +753,144 @@ async fn test_rgn_011_accumulated_drift_ceiling_prevents_death_spiral() {
     let _ = thread.join();
     assert_eq!(handle.status(), RegionStatus::Stopped);
 }
+
+#[tokio::test]
+async fn test_restored_actor_stops_at_move_destination_across_multiple_ticks() {
+    let coordinator = RegionCoordinator::new();
+    let region_id = RegionId::new();
+    let actor_id = EntityId::new();
+
+    let restored = game_domain::RegionStateDto {
+        region_id,
+        epoch: 2,
+        tick: 10,
+        status: RegionStatus::Active,
+        entities: vec![game_domain::EntityStateDto {
+            id: actor_id,
+            position: game_domain::PositionDto {
+                x_millitile: 32_000,
+                y_millitile: 32_000,
+            },
+            velocity: Some(game_domain::VelocityDto { dx: 0, dy: 0 }),
+            health: Some(game_domain::HealthDto {
+                current: 100,
+                max: 100,
+                status: game_domain::CombatStatus::Alive,
+            }),
+            needs: None,
+            personality: None,
+            inventory: None,
+            faction: None,
+            collider: None,
+        }],
+    };
+
+    let handle = coordinator
+        .spawn_region_with_restored_state(
+            region_id,
+            2,
+            MapGrid::default_64x64(),
+            42,
+            None,
+            None,
+            Some(Duration::from_millis(10)),
+            Some(restored),
+        )
+        .expect("spawn restored region");
+
+    // Reconnect / attach existing restored actor
+    handle.ensure_player(actor_id).await.expect("ensure_player");
+
+    let mut cmd = create_test_envelope_with_epoch(
+        region_id,
+        actor_id,
+        1,
+        2,
+        CommandPayload::Move {
+            target_x: 33_000,
+            target_y: 32_000,
+        },
+    );
+    cmd.assigned_tick = 0;
+    coordinator.route_command(cmd).expect("route move");
+
+    // Wait enough ticks for actor to reach (33_000, 32_000) and potentially overshoot if broken
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let snap1 = handle.capture_snapshot().await.unwrap();
+    let ent1 = snap1.entities.iter().find(|e| e.id == actor_id).unwrap();
+    assert_eq!(
+        (ent1.position.x_millitile, ent1.position.y_millitile),
+        (33_000, 32_000),
+        "restored actor must arrive at exact destination"
+    );
+
+    // Wait additional ticks and verify actor remains stopped at destination
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let snap2 = handle.capture_snapshot().await.unwrap();
+    let ent2 = snap2.entities.iter().find(|e| e.id == actor_id).unwrap();
+    assert_eq!(
+        (ent2.position.x_millitile, ent2.position.y_millitile),
+        (33_000, 32_000),
+        "restored actor must stay stopped at destination across subsequent ticks"
+    );
+
+    coordinator.stop_all();
+}
+
+#[tokio::test]
+async fn test_fenced_region_stops_command_acceptance_and_tick_replication() {
+    let coordinator = RegionCoordinator::new();
+    let region_id = RegionId::new();
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+
+    let handle = coordinator
+        .spawn_region_configured(
+            region_id,
+            5,
+            MapGrid::default_64x64(),
+            99,
+            Some(event_tx),
+            None,
+            Some(Duration::from_millis(15)),
+        )
+        .expect("spawn region");
+
+    // Confirm ticks are initially emitted
+    let first_tick = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+        .await
+        .expect("initial tick timeout")
+        .expect("initial tick");
+    assert!(first_tick.tick >= 1);
+
+    // Fence the region (simulating DB lease loss / epoch takeover)
+    coordinator.fence_region(region_id).expect("fence region");
+    assert!(handle.is_fenced());
+
+    // Drain any in-flight tick emitted right before fencing
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    while event_rx.try_recv().is_ok() {}
+
+    // Commands with the old local epoch must now be rejected
+    let mut cmd = create_test_envelope_with_epoch(
+        region_id,
+        EntityId::new(),
+        1,
+        5,
+        CommandPayload::Noop,
+    );
+    cmd.assigned_tick = 0;
+    let err = coordinator.route_command(cmd).unwrap_err();
+    assert!(matches!(err, RouteError::EpochMismatch { .. }), "expected EpochMismatch, got {err:?}");
+
+    // EnsurePlayer must also fail when fenced
+    assert!(handle.ensure_player(EntityId::new()).await.is_err());
+
+    // No further ticks may be replicated while fenced
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        event_rx.try_recv().is_err(),
+        "fenced worker must not emit or replicate ticks"
+    );
+
+    coordinator.stop_all();
+}

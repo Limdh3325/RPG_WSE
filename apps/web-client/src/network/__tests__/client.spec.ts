@@ -355,4 +355,121 @@ describe('GameClient Network & Protocol Unit Tests (Rust shared-protocol v1 comp
 
     client.disconnect();
   });
+
+  it('retries resync_request on timeout and recovers when snapshot arrives', async () => {
+    const client = new GameClient({
+      wsUrl: 'ws://localhost:9000/ws',
+      ticket: 'valid_ticket',
+      resyncTimeoutMs: 30,
+      maxResyncRetries: 2,
+    });
+
+    client.connect();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const ws = MockWebSocket.instances[0];
+
+    ws.receiveMessage({
+      type: 'auth_ok',
+      payload: {
+        session_id: 's1',
+        actor_id: 'actor-1',
+        region_id: 'r1',
+        protocol_version: 1,
+      },
+    });
+    ws.receiveMessage({
+      type: 'world_snapshot',
+      payload: {
+        snapshot_id: 'snap-1',
+        world_revision: 10,
+        region_tick: 100,
+        entities: [],
+      },
+    });
+
+    // Trigger delta gap
+    ws.receiveMessage({
+      type: 'state_delta',
+      payload: {
+        baseline_id: 'snap-1',
+        delta_seq: 3,
+        region_tick: 103,
+        changed: [],
+        removed: [],
+      },
+    });
+
+    // Wait past first timeout so retry fires
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const resyncs = ws.sent.map((s) => JSON.parse(s)).filter((m) => m.type === 'resync_request');
+    expect(resyncs.length).toBeGreaterThanOrEqual(2);
+
+    // Now server recovers with snapshot
+    const recovered = { id: 'actor-1', x: 35, y: 32, entity_type: 'player' };
+    ws.receiveMessage({
+      type: 'world_snapshot',
+      payload: {
+        snapshot_id: 'snap-2',
+        world_revision: 11,
+        region_tick: 104,
+        entities: [recovered],
+      },
+    });
+
+    expect(client.getEntities()).toEqual([recovered]);
+    expect(client.getState()).toBe('connected');
+    client.disconnect();
+  });
+
+  it('closes stalled connection when resync retries are exhausted', async () => {
+    const client = new GameClient({
+      wsUrl: 'ws://localhost:9000/ws',
+      ticket: 'valid_ticket',
+      resyncTimeoutMs: 20,
+      maxResyncRetries: 1,
+    });
+
+    const errors: any[] = [];
+    client.on('error', (err) => errors.push(err));
+
+    client.connect();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const ws = MockWebSocket.instances[0];
+
+    ws.receiveMessage({
+      type: 'auth_ok',
+      payload: {
+        session_id: 's1',
+        actor_id: 'a1',
+        region_id: 'r1',
+        protocol_version: 1,
+      },
+    });
+    ws.receiveMessage({
+      type: 'world_snapshot',
+      payload: {
+        snapshot_id: 'snap-1',
+        world_revision: 10,
+        region_tick: 100,
+        entities: [],
+      },
+    });
+
+    // Trigger delta gap and never send snapshot
+    ws.receiveMessage({
+      type: 'state_delta',
+      payload: {
+        baseline_id: 'snap-1',
+        delta_seq: 4,
+        region_tick: 104,
+        changed: [],
+        removed: [],
+      },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(errors.length).toBeGreaterThanOrEqual(1);
+    expect(ws.readyState).toBe(MockWebSocket.CLOSED);
+    expect(client.getState()).toBe('disconnected');
+  });
 });

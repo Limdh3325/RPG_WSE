@@ -112,7 +112,35 @@ impl SimulationEngine {
     pub fn restore_canonical_state(&mut self, state: game_domain::RegionStateDto) -> Result<(), game_domain::DomainError> {
         self.world.import_canonical(state)?;
         self.clock.current_tick = self.world.meta.tick;
+        let entity_ids: Vec<EntityId> = self.world.index.iter().map(|(id, _)| *id).collect();
+        for id in entity_ids {
+            if let Some(entity) = self.world.get_entity(id) {
+                let mut entity_mut = self.world.world.entity_mut(entity);
+                if entity_mut.get::<CombatStats>().is_none() {
+                    entity_mut.insert(CombatStats::new(1500, 10, 0, 3));
+                }
+                if entity_mut.get::<Navigation>().is_none() {
+                    entity_mut.insert(Navigation::new(200));
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Ensures an existing actor entity has required runtime components (Velocity, CombatStats, Navigation).
+    pub fn ensure_actor_components(&mut self, id: EntityId) {
+        if let Some(entity) = self.world.get_entity(id) {
+            let mut entity_mut = self.world.world.entity_mut(entity);
+            if entity_mut.get::<Velocity>().is_none() {
+                entity_mut.insert(Velocity::new(0, 0));
+            }
+            if entity_mut.get::<CombatStats>().is_none() {
+                entity_mut.insert(CombatStats::new(1500, 10, 0, 3));
+            }
+            if entity_mut.get::<Navigation>().is_none() {
+                entity_mut.insert(Navigation::new(200));
+            }
+        }
     }
 
     /// Acknowledges and settles a durable loot intent, removing it from pending and recording it as settled.
@@ -225,15 +253,7 @@ impl SimulationEngine {
                 collider: None,
             })?;
 
-        if let Some(entity) = self.world.get_entity(id) {
-            let mut entity_mut = self.world.world.entity_mut(entity);
-            if entity_mut.get::<CombatStats>().is_none() {
-                entity_mut.insert(CombatStats::new(1500, 10, 0, 3));
-            }
-            if entity_mut.get::<Navigation>().is_none() {
-                entity_mut.insert(Navigation::new(200));
-            }
-        }
+        self.ensure_actor_components(id);
         Ok(())
     }
 
@@ -818,16 +838,12 @@ impl SimulationEngine {
                     nav.waypoints.clear();
                     nav.current_waypoint_idx = 0;
                 } else {
-                    let pos = entity_mut
-                        .get::<Position>()
-                        .copied()
-                        .unwrap_or_else(|| Position::new(0, 0));
-                    let dx = ((target_x as i128 - pos.x_millitile as i128).clamp(-500, 500)) as i32;
-                    let dy = ((target_y as i128 - pos.y_millitile as i128).clamp(-500, 500)) as i32;
-                    if let Some(mut vel) = entity_mut.get_mut::<Velocity>() {
-                        vel.dx = dx;
-                        vel.dy = dy;
-                    }
+                    let mut nav = Navigation::new(200);
+                    nav.target_x_millitile = Some(target_x);
+                    nav.target_y_millitile = Some(target_y);
+                    nav.state = NavigationState::PathRequested;
+                    nav.path_version = 1;
+                    entity_mut.insert(nav);
                 }
             }
         }
