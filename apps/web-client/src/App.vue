@@ -525,7 +525,7 @@ async function handleConnect() {
     addLog('Requesting fresh one-time auth ticket from server...', 'info');
     const validActor = ensureUuid(actorId.value);
     actorId.value = validActor;
-    const resolvedRegion = regionId.value || (await fetchDefaultRegionId());
+    const resolvedRegion = await fetchDefaultRegionId();
     const validRegion = ensureUuid(resolvedRegion);
     activeTicket = await fetchWsTicket(DEFAULT_ACCOUNT_ID, validActor, validRegion);
     addLog('Auth ticket issued successfully from server.', 'info');
@@ -556,6 +556,8 @@ async function handleConnect() {
       connectionStatusText.value = state.toUpperCase();
     } else {
       isConnected.value = false;
+      entities.value.clear();
+      regionId.value = '';
       connectionStatus.value = 'DISCONNECTED';
       connectionStatusText.value = 'DISCONNECTED';
     }
@@ -573,6 +575,7 @@ async function handleConnect() {
   });
 
   client.on('auth_error', (payload) => {
+    regionId.value = '';
     connectionStatus.value = 'ERROR';
     connectionStatusText.value = 'AUTH_ERROR';
     addLog(`Auth failed: [${payload.code}] ${payload.message}`, 'error');
