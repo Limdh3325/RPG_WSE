@@ -1,11 +1,10 @@
 use axum::http::StatusCode;
 use axum::routing::get;
-use axum::{Json, Router};
+use axum::Router;
 use clap::Parser;
 use game_domain::id::{RegionId, SessionId};
 use game_server::config::Config;
 use networking::{DEFAULT_SETTLEMENT_REGION_ID, GatewayState, create_gateway_router};
-use shared_protocol::EntityStateWire;
 use simulation_core::coordinator::RegionCoordinator;
 use simulation_systems::economy::SettlementEconomy;
 use simulation_systems::faction::FactionManager;
@@ -102,7 +101,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Initialize RegionCoordinator and spawn authoritative settlement RegionWorker
     let coordinator = Arc::new(RegionCoordinator::new());
     let tick_interval = Duration::from_millis(1000 / config.simulation.tick_rate_hz as u64);
-    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(1024);
+    let (event_tx, event_rx) = tokio::sync::mpsc::channel(1024);
 
     let hooks = Box::new(IntegratedSimulationHooks::new(
         NpcAiSystem::default(),
@@ -127,74 +126,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .expect("failed to spawn settlement region worker");
 
-    // 2. Initialize Gateway State with RegionCoordinator and Replicator
-    let state = Arc::new(GatewayState::default().with_coordinator(coordinator.clone()));
-    let replicator = state.get_or_create_replicator(DEFAULT_SETTLEMENT_REGION_ID);
-
-    // 3. Connect TickOutput event stream to RegionReplicator
-    tokio::spawn(async move {
-        while let Some(tick_output) = event_rx.recv().await {
-            let mut entities_wire: Vec<EntityStateWire> = Vec::new();
-            // Replicate player & NPC position/stats from tick events or canonical state
-            for event in &tick_output.events {
-                match event {
-                    simulation_core::event::SimulationEvent::EntityMoved {
-                        entity_id,
-                        to_x,
-                        to_y,
-                        ..
-                    } => {
-                        entities_wire.push(EntityStateWire {
-                            id: entity_id.0,
-                            x: (*to_x / 1000) as i32,
-                            y: (*to_y / 1000) as i32,
-                            entity_type: "player".into(),
-                            hp: Some(100),
-                            max_hp: Some(100),
-                            name: Some("Entity".into()),
-                        });
-                    }
-                    simulation_core::event::SimulationEvent::NpcDecisionExecuted {
-                        entity_id,
-                        tick,
-                    } => {
-                        entities_wire.push(EntityStateWire {
-                            id: entity_id.0,
-                            x: 32,
-                            y: 32,
-                            entity_type: "npc".into(),
-                            hp: Some(100),
-                            max_hp: Some(100),
-                            name: Some(format!("NPC-tick-{}", tick)),
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            if !entities_wire.is_empty() {
-                replicator.broadcast_tick(tick_output.tick, &entities_wire);
-            }
-        }
-    });
+    let state = Arc::new(
+        GatewayState::default()
+            .with_coordinator(coordinator.clone())
+            .with_default_settlement_region(settlement_region_id.0),
+    );
+    let replicator = state.get_or_create_replicator(settlement_region_id.0);
+    tokio::spawn(game_server::replicate_region_ticks(replicator, event_rx));
 
     // 4. Persistence background workers: Lease renewal, Snapshotting, and Loot Intent Settlement
     if let (Some(pool), Some(owner_id)) = (db_pool, lease_owner_id) {
         let lease_pool = pool.clone();
         let region_uuid = settlement_region_id.0;
         let lease_owner = owner_id.clone();
+        let lease_handle = region_handle.clone();
         let renew_secs = config.region.lease_renew_seconds.max(1);
         let lease_ttl = config.region.lease_seconds;
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(renew_secs));
+            let mut last_renewed_at = std::time::Instant::now();
             loop {
                 interval.tick().await;
-                match persistence::acquire_or_renew_lease(&lease_pool, region_uuid, &lease_owner, lease_ttl as i64).await {
-                    Ok(renewed_epoch) => {
-                        tracing::trace!(region_id = %region_uuid, epoch = renewed_epoch, "region lease renewed");
-                    }
-                    Err(e) => {
-                        tracing::error!(region_id = %region_uuid, error = %e, "failed to renew region lease");
-                    }
+                let outcome = persistence::acquire_or_renew_lease(
+                    &lease_pool,
+                    region_uuid,
+                    &lease_owner,
+                    lease_ttl as i64,
+                )
+                .await;
+                if !game_server::evaluate_lease_renewal(
+                    &lease_handle,
+                    epoch,
+                    lease_ttl,
+                    &mut last_renewed_at,
+                    outcome,
+                ) {
+                    break;
                 }
             }
         });
@@ -207,6 +174,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut interval = tokio::time::interval(Duration::from_secs(snapshot_secs));
             loop {
                 interval.tick().await;
+                if snapshot_handle.is_fenced() {
+                    break;
+                }
                 match snapshot_handle.capture_snapshot().await {
                     Ok(dto) => {
                         let snap_dto = persistence::SnapshotDto {
@@ -257,28 +227,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn create_app_router(state: Arc<GatewayState>) -> Router {
     create_gateway_router(state)
-        .route(
-            "/health/live",
-            get(|| async {
-                Json(serde_json::json!({
-                    "service": "wse-game-server",
-                    "milestone": "M5",
-                    "status": "live",
-                    "reason": "process_running"
-                }))
-            }),
-        )
-        .route(
-            "/health/ready",
-            get(|| async {
-                Json(serde_json::json!({
-                    "service": "wse-game-server",
-                    "milestone": "M5",
-                    "status": "ready",
-                    "reason": "simulation_and_persistence_active"
-                }))
-            }),
-        )
         .route("/", get(index_handler))
         .route("/{*path}", get(static_file_handler))
 }
