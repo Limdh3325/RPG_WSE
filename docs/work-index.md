@@ -19,3 +19,4 @@
 | WORK-20261212-01 | 다음 개발 작업 우선순위 검토 | [요청](../inbox/WORK-20261212-01.md) | [결과](../outbox/WORK-20261212-01.md) | DONE | main 직접 반영 (0d4fde7) | 현재 발견 없음 |
 | WORK-20261212-02 | 개척촌 플레이 3단계 상세 기획 | [요청·기획 목록](../inbox/WORK-20261212-02.md) | [결과](../outbox/WORK-20261212-02.md) | DONE | main 직접 반영 (4935f3a) | 현재 발견 없음 |
 | WORK-20261212-03 | 개척촌 1단계: 두 플레이어 이동 동기화 | [요청](../inbox/WORK-20261212-03.md) | [결과](../outbox/WORK-20261212-03.md) | DONE | GitHub `main` 머지 완료: [#16](https://github.com/Limdh3325/RPG_WSE/pull/16), `cb4114b269c8e6d2ce11d673003bdaf9ae1228a3` (`origin/main` 확인) | 현재 발견 없음 |
+| WORK-20270101-01 | 개척촌 2단계 식량 구매 복구 | [요청](../inbox/WORK-20270101-01.md) | [결과](../outbox/WORK-20270101-01.md) | DONE | GitHub PR 생성 완료: [#18](https://github.com/Limdh3325/RPG_WSE/pull/18) (`feat/food-purchase-recovery`) | 현재 발견 없음 |

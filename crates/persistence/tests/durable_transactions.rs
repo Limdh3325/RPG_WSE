@@ -172,6 +172,18 @@ async fn get_market_stock(pool: &PgPool, settlement_id: Uuid, sku: &str) -> i64 
     qty
 }
 
+async fn get_inventory_quantity(pool: &PgPool, owner_entity_id: Uuid, sku: &str) -> i64 {
+    let row: Option<(i64,)> = sqlx::query_as(
+        "SELECT quantity FROM inventory_slots WHERE owner_entity_id = $1 AND sku = $2",
+    )
+    .bind(owner_entity_id)
+    .bind(sku)
+    .fetch_optional(pool)
+    .await
+    .expect("fetch inventory");
+    row.map(|r| r.0).unwrap_or(0)
+}
+
 #[tokio::test]
 async fn test_per_001_failpoint_before_begin_no_state_change() {
     let Some(pool) = setup_test_pool().await else {
@@ -1183,4 +1195,615 @@ async fn test_per_020_incompatible_event_version_fails_recovery() {
         matches!(res, Err(PersistenceError::IncompatibleVersion { .. })),
         "Recovery must fail with IncompatibleVersion when domain event version is unsupported"
     );
+}
+#[tokio::test]
+async fn stale_market_price_cannot_charge() {
+    let Some(pool) = setup_test_pool().await else {
+        return;
+    };
+    let fixture = create_test_fixture(&pool, 1000, 50).await;
+    let writer = DurableWriter::new(pool.clone());
+
+    let command_id = Uuid::new_v4();
+    let intent = DurableIntent {
+        command_id,
+        world_id: fixture.world_id,
+        region_id: fixture.region_id,
+        ownership_epoch: fixture.epoch,
+        actor_id: Some(fixture.actor_id),
+        payload_hash: [2u8; 32],
+        tick: 11,
+        operations: vec![DurableOperation::MarketPurchase {
+            settlement_id: fixture.settlement_id,
+            buyer_wallet_id: fixture.buyer_wallet_id,
+            seller_wallet_id: None,
+            sku: "potion_healing".to_string(),
+            quantity: 5,
+            unit_price: 1,
+        }],
+        emitted_events: vec![],
+    };
+
+    let result = writer.commit_intent(intent).await;
+    assert!(result.is_err(), "client price replaced market price");
+    assert_eq!(
+        get_wallet_balance(&pool, fixture.buyer_wallet_id).await,
+        1000
+    );
+}
+
+struct FoodSettlementFixture {
+    world_id: Uuid,
+    region_id: Uuid,
+    settlement_id: Uuid,
+    actor_a_id: Uuid,
+    actor_b_id: Uuid,
+    epoch: i64,
+}
+
+async fn create_food_settlement_fixture(pool: &PgPool) -> FoodSettlementFixture {
+    let world_id = Uuid::new_v4();
+    let region_id = Uuid::new_v4();
+    let actor_a_id = Uuid::new_v4();
+    let actor_b_id = Uuid::new_v4();
+    let settlement_id = region_id;
+
+    // 1. World
+    sqlx::query(
+        "INSERT INTO worlds (id, name, seed, rules_version) VALUES ($1, $2, 42, 1) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(world_id)
+    .bind("Food World")
+    .execute(pool)
+    .await
+    .expect("insert world");
+
+    // 2. Region
+    sqlx::query(
+        "INSERT INTO regions (id, world_id, name, grid_width, grid_height, durable_event_seq) VALUES ($1, $2, $3, 100, 100, 0) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(region_id)
+    .bind(world_id)
+    .bind(format!("region-{}", &region_id.to_string()[..8]))
+    .execute(pool)
+    .await
+    .expect("insert region");
+
+    // 3. Lease
+    let epoch = acquire_or_renew_lease(pool, region_id, "test_worker_food", 60)
+        .await
+        .expect("acquire lease");
+
+    // 4. Actor A & B Entities and Wallets (20G each)
+    for actor_id in [actor_a_id, actor_b_id] {
+        sqlx::query(
+            "INSERT INTO entities (id, region_id, kind, state_version, persistent_json) VALUES ($1, $2, 'PLAYER', 1, '{}') ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(actor_id)
+        .bind(region_id)
+        .execute(pool)
+        .await
+        .expect("insert actor entity");
+
+        sqlx::query(
+            "INSERT INTO wallets (entity_id, gold, version) VALUES ($1, 20, 1) ON CONFLICT (entity_id) DO UPDATE SET gold = 20, version = 1",
+        )
+        .bind(actor_id)
+        .execute(pool)
+        .await
+        .expect("insert wallet");
+    }
+
+    // 5. Settlement
+    sqlx::query(
+        "INSERT INTO settlements (id, region_id, name, population, food_stock, food_capacity, security_index, shortage_active, version) VALUES ($1, $2, $3, 100, 50, 100, 500, false, 1) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(settlement_id)
+    .bind(region_id)
+    .bind(format!("town-{}", &settlement_id.to_string()[..8]))
+    .execute(pool)
+    .await
+    .expect("insert settlement");
+
+    // 6. Food in Item Catalog
+    sqlx::query(
+        "INSERT INTO item_catalog (sku, name, stackable, max_stack, base_price) VALUES ($1, 'Food Ration', true, 999, 10) ON CONFLICT (sku) DO NOTHING",
+    )
+    .bind("food")
+    .execute(pool)
+    .await
+    .expect("insert food item catalog");
+
+    // 7. Market Stock (1 food at 10G)
+    sqlx::query(
+        "INSERT INTO market_stock (settlement_id, sku, quantity, price, target_stock, version) VALUES ($1, $2, 1, 10, 100, 1) ON CONFLICT (settlement_id, sku) DO UPDATE SET quantity = 1, price = 10, version = 1",
+    )
+    .bind(settlement_id)
+    .bind("food")
+    .execute(pool)
+    .await
+    .expect("insert food stock");
+
+    FoodSettlementFixture {
+        world_id,
+        region_id,
+        settlement_id,
+        actor_a_id,
+        actor_b_id,
+        epoch,
+    }
+}
+
+#[tokio::test]
+async fn test_scenario_p1_settlement_food_purchase() {
+    let Some(pool) = setup_test_pool().await else {
+        return;
+    };
+    let fixture = create_food_settlement_fixture(&pool).await;
+    let writer = DurableWriter::new(pool.clone());
+
+    // A buys 1 food for 10G
+    let command_id = Uuid::new_v4();
+    let event_id = Uuid::new_v4();
+    let intent = DurableIntent {
+        command_id,
+        world_id: fixture.world_id,
+        region_id: fixture.region_id,
+        ownership_epoch: fixture.epoch,
+        actor_id: Some(fixture.actor_a_id),
+        payload_hash: [101u8; 32],
+        tick: 10,
+        operations: vec![DurableOperation::MarketPurchase {
+            settlement_id: fixture.settlement_id,
+            buyer_wallet_id: fixture.actor_a_id,
+            seller_wallet_id: None,
+            sku: "food".to_string(),
+            quantity: 1,
+            unit_price: 10,
+        }],
+        emitted_events: vec![DurableEvent {
+            event_id,
+            event_type: "ItemPurchased".into(),
+            schema_version: 1,
+            rules_version: 1,
+            tick: 10,
+            causation_event_id: None,
+            correlation_id: command_id,
+            payload: serde_json::json!({
+                "buyer_id": fixture.actor_a_id,
+                "sku": "food",
+                "quantity": 1,
+                "unit_price": 10
+            }),
+            outbox_topic: Some("settlement.market.purchases".into()),
+        }],
+    };
+
+    let result = writer.commit_intent(intent).await;
+    assert!(result.is_ok(), "P1 food purchase commit failed: {result:?}");
+
+    // Assert: A 10G & 1 food, B 20G & 0 food, Market 0 stock
+    assert_eq!(get_wallet_balance(&pool, fixture.actor_a_id).await, 10);
+    assert_eq!(
+        get_inventory_quantity(&pool, fixture.actor_a_id, "food").await,
+        1
+    );
+    assert_eq!(get_wallet_balance(&pool, fixture.actor_b_id).await, 20);
+    assert_eq!(
+        get_inventory_quantity(&pool, fixture.actor_b_id, "food").await,
+        0
+    );
+    assert_eq!(
+        get_market_stock(&pool, fixture.settlement_id, "food").await,
+        0
+    );
+
+    // Verify receipt and committed sequence
+    let receipt = writer
+        .query_receipt(command_id)
+        .await
+        .expect("query receipt")
+        .expect("receipt must exist");
+    assert_eq!(receipt.status, ReceiptStatus::Succeeded);
+    assert_eq!(receipt.committed_tick, Some(10));
+
+    let (durable_seq,): (i64,) =
+        sqlx::query_as("SELECT durable_event_seq FROM regions WHERE id = $1")
+            .bind(fixture.region_id)
+            .fetch_one(&pool)
+            .await
+            .expect("fetch durable_event_seq");
+    assert_eq!(durable_seq, 1);
+}
+
+#[tokio::test]
+async fn test_scenario_p2_failure_and_idempotent_100_replays() {
+    let Some(pool) = setup_test_pool().await else {
+        return;
+    };
+    let fixture = create_food_settlement_fixture(&pool).await;
+    let writer = DurableWriter::new(pool.clone());
+
+    // 1. Fail before commit -> initial state maintained
+    writer.set_failpoint("before_commit").await;
+    let cmd1 = Uuid::new_v4();
+    let intent1 = DurableIntent {
+        command_id: cmd1,
+        world_id: fixture.world_id,
+        region_id: fixture.region_id,
+        ownership_epoch: fixture.epoch,
+        actor_id: Some(fixture.actor_a_id),
+        payload_hash: [102u8; 32],
+        tick: 11,
+        operations: vec![DurableOperation::MarketPurchase {
+            settlement_id: fixture.settlement_id,
+            buyer_wallet_id: fixture.actor_a_id,
+            seller_wallet_id: None,
+            sku: "food".to_string(),
+            quantity: 1,
+            unit_price: 10,
+        }],
+        emitted_events: vec![],
+    };
+    let res1 = writer.commit_intent(intent1).await;
+    assert!(res1.is_err(), "must fail before commit");
+    writer.clear_failpoint("before_commit").await;
+
+    // Verify initial state held: A 20G, 0 food, Market 1 stock
+    assert_eq!(get_wallet_balance(&pool, fixture.actor_a_id).await, 20);
+    assert_eq!(
+        get_inventory_quantity(&pool, fixture.actor_a_id, "food").await,
+        0
+    );
+    assert_eq!(
+        get_market_stock(&pool, fixture.settlement_id, "food").await,
+        1
+    );
+
+    // 2. Commit succeeds, ACK lost (failpoint after_commit_before_ack)
+    writer.set_failpoint("after_commit_before_ack").await;
+    let cmd2 = Uuid::new_v4();
+    let intent2 = DurableIntent {
+        command_id: cmd2,
+        world_id: fixture.world_id,
+        region_id: fixture.region_id,
+        ownership_epoch: fixture.epoch,
+        actor_id: Some(fixture.actor_a_id),
+        payload_hash: [103u8; 32],
+        tick: 12,
+        operations: vec![DurableOperation::MarketPurchase {
+            settlement_id: fixture.settlement_id,
+            buyer_wallet_id: fixture.actor_a_id,
+            seller_wallet_id: None,
+            sku: "food".to_string(),
+            quantity: 1,
+            unit_price: 10,
+        }],
+        emitted_events: vec![],
+    };
+    let res2 = writer.commit_intent(intent2.clone()).await;
+    assert!(res2.is_err(), "failpoint returns error before ack");
+    writer.clear_failpoint("after_commit_before_ack").await;
+
+    // Query receipt verifies success and restores P1 values
+    let receipt2 = writer
+        .query_receipt(cmd2)
+        .await
+        .unwrap()
+        .expect("receipt exists");
+    assert_eq!(receipt2.status, ReceiptStatus::Succeeded);
+    assert_eq!(get_wallet_balance(&pool, fixture.actor_a_id).await, 10);
+    assert_eq!(
+        get_inventory_quantity(&pool, fixture.actor_a_id, "food").await,
+        1
+    );
+    assert_eq!(
+        get_market_stock(&pool, fixture.settlement_id, "food").await,
+        0
+    );
+
+    // 3. 100 replays of the same command ID -> exactly 1 charge maintained
+    for _ in 0..100 {
+        let replay_res = writer.commit_intent(intent2.clone()).await;
+        assert_eq!(replay_res.unwrap().status, ReceiptStatus::Succeeded);
+    }
+    assert_eq!(get_wallet_balance(&pool, fixture.actor_a_id).await, 10);
+    assert_eq!(
+        get_inventory_quantity(&pool, fixture.actor_a_id, "food").await,
+        1
+    );
+    assert_eq!(
+        get_market_stock(&pool, fixture.settlement_id, "food").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn test_scenario_p3_competing_buyers_for_last_food() {
+    let Some(pool) = setup_test_pool().await else {
+        return;
+    };
+    let fixture = create_food_settlement_fixture(&pool).await;
+    let writer = DurableWriter::new(pool.clone());
+
+    let cmd_a = Uuid::new_v4();
+    let intent_a = DurableIntent {
+        command_id: cmd_a,
+        world_id: fixture.world_id,
+        region_id: fixture.region_id,
+        ownership_epoch: fixture.epoch,
+        actor_id: Some(fixture.actor_a_id),
+        payload_hash: [104u8; 32],
+        tick: 20,
+        operations: vec![DurableOperation::MarketPurchase {
+            settlement_id: fixture.settlement_id,
+            buyer_wallet_id: fixture.actor_a_id,
+            seller_wallet_id: None,
+            sku: "food".to_string(),
+            quantity: 1,
+            unit_price: 10,
+        }],
+        emitted_events: vec![],
+    };
+
+    let cmd_b = Uuid::new_v4();
+    let intent_b = DurableIntent {
+        command_id: cmd_b,
+        world_id: fixture.world_id,
+        region_id: fixture.region_id,
+        ownership_epoch: fixture.epoch,
+        actor_id: Some(fixture.actor_b_id),
+        payload_hash: [105u8; 32],
+        tick: 20,
+        operations: vec![DurableOperation::MarketPurchase {
+            settlement_id: fixture.settlement_id,
+            buyer_wallet_id: fixture.actor_b_id,
+            seller_wallet_id: None,
+            sku: "food".to_string(),
+            quantity: 1,
+            unit_price: 10,
+        }],
+        emitted_events: vec![],
+    };
+
+    let (res_a, res_b) = tokio::join!(
+        writer.commit_intent(intent_a),
+        writer.commit_intent(intent_b)
+    );
+
+    let a_succeeded = res_a
+        .as_ref()
+        .is_ok_and(|ack| ack.status == ReceiptStatus::Succeeded);
+    let b_succeeded = res_b
+        .as_ref()
+        .is_ok_and(|ack| ack.status == ReceiptStatus::Succeeded);
+
+    // Exactly one must succeed, the other fails with InsufficientStock
+    assert!(
+        (a_succeeded && !b_succeeded) || (!a_succeeded && b_succeeded),
+        "Exactly one purchase must succeed for the last stock. A: {res_a:?}, B: {res_b:?}"
+    );
+
+    let bal_a = get_wallet_balance(&pool, fixture.actor_a_id).await;
+    let bal_b = get_wallet_balance(&pool, fixture.actor_b_id).await;
+    assert_eq!(bal_a + bal_b, 30, "Total gold deducted must be exactly 10G");
+    assert_eq!(
+        get_market_stock(&pool, fixture.settlement_id, "food").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn test_scenario_p4_snapshot_and_crash_recovery_food() {
+    let Some(pool) = setup_test_pool().await else {
+        return;
+    };
+    let fixture = create_food_settlement_fixture(&pool).await;
+    let writer = DurableWriter::new(pool.clone());
+
+    // 1. Initial snapshot before purchase (tick 5, seq 0)
+    let snapshot_dto = persistence::SnapshotDto {
+        region_id: fixture.region_id,
+        tick: 5,
+        committed_event_seq: 0,
+        ownership_epoch: fixture.epoch,
+        schema_version: 1,
+        engine_version: "0.1.0".to_string(),
+        rules_version: 1,
+        rng_seed: 42,
+        rng_step: 5,
+        state: game_domain::RegionStateDto {
+            region_id: game_domain::id::RegionId(fixture.region_id),
+            epoch: fixture.epoch as u64,
+            tick: 5,
+            status: game_domain::RegionStatus::Active,
+            entities: vec![],
+        },
+        scheduled_actions: vec![],
+    };
+    persistence::SnapshotManager::save_snapshot_fenced(&pool, &snapshot_dto, fixture.epoch)
+        .await
+        .expect("save initial snapshot");
+
+    // 2. Commit Food purchase (tick 10) emitting domain event
+    let cmd = Uuid::new_v4();
+    let ev_id = Uuid::new_v4();
+    let intent = DurableIntent {
+        command_id: cmd,
+        world_id: fixture.world_id,
+        region_id: fixture.region_id,
+        ownership_epoch: fixture.epoch,
+        actor_id: Some(fixture.actor_a_id),
+        payload_hash: [106u8; 32],
+        tick: 10,
+        operations: vec![DurableOperation::MarketPurchase {
+            settlement_id: fixture.settlement_id,
+            buyer_wallet_id: fixture.actor_a_id,
+            seller_wallet_id: None,
+            sku: "food".to_string(),
+            quantity: 1,
+            unit_price: 10,
+        }],
+        emitted_events: vec![DurableEvent {
+            event_id: ev_id,
+            event_type: "ItemPurchased".into(),
+            schema_version: 1,
+            rules_version: 1,
+            tick: 10,
+            causation_event_id: None,
+            correlation_id: cmd,
+            payload: serde_json::json!({
+                "buyer_id": fixture.actor_a_id,
+                "sku": "food",
+                "quantity": 1,
+                "unit_price": 10
+            }),
+            outbox_topic: Some("settlement.market.purchases".into()),
+        }],
+    };
+    writer.commit_intent(intent).await.expect("commit purchase");
+
+    // 3. Crash recovery #1
+    let recovered1 = persistence::RecoveryManager::recover_region(
+        &pool,
+        fixture.region_id,
+        "worker-p4-first-restart",
+        60,
+    )
+    .await
+    .expect("recover region #1");
+
+    assert_eq!(recovered1.replayed_events_count, 1);
+    assert_eq!(recovered1.committed_event_seq, 1);
+    assert_eq!(get_wallet_balance(&pool, fixture.actor_a_id).await, 10);
+    assert_eq!(
+        get_inventory_quantity(&pool, fixture.actor_a_id, "food").await,
+        1
+    );
+    assert_eq!(
+        get_market_stock(&pool, fixture.settlement_id, "food").await,
+        0
+    );
+
+    // 4. Crash recovery #2 (re-recovery must yield identical balances and no duplicate events)
+    let recovered2 = persistence::RecoveryManager::recover_region(
+        &pool,
+        fixture.region_id,
+        "worker-p4-second-restart",
+        60,
+    )
+    .await
+    .expect("recover region #2");
+
+    assert_eq!(recovered2.committed_event_seq, 1);
+    assert_eq!(get_wallet_balance(&pool, fixture.actor_a_id).await, 10);
+    assert_eq!(
+        get_inventory_quantity(&pool, fixture.actor_a_id, "food").await,
+        1
+    );
+    assert_eq!(
+        get_market_stock(&pool, fixture.settlement_id, "food").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn test_scenario_p5_stale_price_and_payload_tamper_rejected() {
+    let Some(pool) = setup_test_pool().await else {
+        return;
+    };
+    let fixture = create_food_settlement_fixture(&pool).await;
+    let writer = DurableWriter::new(pool.clone());
+
+    // 1. Purchase with stale price (5G vs market price 10G) -> Rejected with price_changed
+    let cmd1 = Uuid::new_v4();
+    let intent_stale = DurableIntent {
+        command_id: cmd1,
+        world_id: fixture.world_id,
+        region_id: fixture.region_id,
+        ownership_epoch: fixture.epoch,
+        actor_id: Some(fixture.actor_a_id),
+        payload_hash: [107u8; 32],
+        tick: 30,
+        operations: vec![DurableOperation::MarketPurchase {
+            settlement_id: fixture.settlement_id,
+            buyer_wallet_id: fixture.actor_a_id,
+            seller_wallet_id: None,
+            sku: "food".to_string(),
+            quantity: 1,
+            unit_price: 5, // Stale!
+        }],
+        emitted_events: vec![],
+    };
+    let res_stale = writer.commit_intent(intent_stale).await;
+    assert!(
+        matches!(res_stale, Err(PersistenceError::InvalidOperation(ref msg)) if msg.contains("price_changed")),
+        "Stale price must be rejected: {res_stale:?}"
+    );
+
+    // Balances and stocks completely untouched
+    assert_eq!(get_wallet_balance(&pool, fixture.actor_a_id).await, 20);
+    assert_eq!(
+        get_market_stock(&pool, fixture.settlement_id, "food").await,
+        1
+    );
+
+    // 2. New purchase with current market price 10G succeeds!
+    let cmd2 = Uuid::new_v4();
+    let intent_fresh = DurableIntent {
+        command_id: cmd2,
+        world_id: fixture.world_id,
+        region_id: fixture.region_id,
+        ownership_epoch: fixture.epoch,
+        actor_id: Some(fixture.actor_a_id),
+        payload_hash: [108u8; 32],
+        tick: 31,
+        operations: vec![DurableOperation::MarketPurchase {
+            settlement_id: fixture.settlement_id,
+            buyer_wallet_id: fixture.actor_a_id,
+            seller_wallet_id: None,
+            sku: "food".to_string(),
+            quantity: 1,
+            unit_price: 10,
+        }],
+        emitted_events: vec![],
+    };
+    let res_fresh = writer.commit_intent(intent_fresh).await;
+    assert_eq!(res_fresh.unwrap().status, ReceiptStatus::Succeeded);
+    assert_eq!(get_wallet_balance(&pool, fixture.actor_a_id).await, 10);
+    assert_eq!(
+        get_inventory_quantity(&pool, fixture.actor_a_id, "food").await,
+        1
+    );
+    assert_eq!(
+        get_market_stock(&pool, fixture.settlement_id, "food").await,
+        0
+    );
+
+    // 3. Reusing cmd2 with tampered payload_hash or operations must be rejected with CommandHashMismatch
+    let intent_tampered = DurableIntent {
+        command_id: cmd2, // Reused ID
+        world_id: fixture.world_id,
+        region_id: fixture.region_id,
+        ownership_epoch: fixture.epoch,
+        actor_id: Some(fixture.actor_a_id),
+        payload_hash: [99u8; 32], // Tampered!
+        tick: 32,
+        operations: vec![DurableOperation::WalletTransfer {
+            wallet_id: fixture.actor_a_id,
+            delta: 100,
+        }],
+        emitted_events: vec![],
+    };
+    let res_tampered = writer.commit_intent(intent_tampered).await;
+    assert!(
+        matches!(
+            res_tampered,
+            Err(PersistenceError::CommandHashMismatch { .. })
+        ),
+        "Reused command ID with different hash must be rejected: {res_tampered:?}"
+    );
+
+    // No extra assets modified
+    assert_eq!(get_wallet_balance(&pool, fixture.actor_a_id).await, 10);
 }

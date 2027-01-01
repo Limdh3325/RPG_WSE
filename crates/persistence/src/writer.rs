@@ -425,9 +425,9 @@ impl DurableWriter {
                     }
 
                     // Check stock
-                    let (stock,): (i64,) = sqlx::query_as(
+                    let (stock, price): (i64,i64) = sqlx::query_as(
                         r#"
-                        SELECT quantity FROM market_stock WHERE settlement_id = $1 AND sku = $2
+                        SELECT quantity,price FROM market_stock WHERE settlement_id = $1 AND sku = $2 FOR UPDATE
                         "#,
                     )
                     .bind(settlement_id)
@@ -435,6 +435,11 @@ impl DurableWriter {
                     .fetch_one(&mut **tx)
                     .await?;
 
+                    if price != *unit_price {
+                        return Err(PersistenceError::InvalidOperation(format!(
+                            "price_changed:{price}"
+                        )));
+                    }
                     if stock < *quantity {
                         return Err(PersistenceError::InsufficientStock {
                             settlement_id: *settlement_id,
